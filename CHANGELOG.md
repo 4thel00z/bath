@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/4thel00z/bath/compare/v0.3.3...v0.4.0) - 2026-08-05
+
+### Added
+
+- *(tui)* harden against data loss, terminal corruption, and input bugs
+
+### Other
+
+- *(release)* let release-plz own the 0.4.0 bump
+- bump version to 0.4.0
+
 ## [0.3.3](https://github.com/4thel00z/bath/compare/v0.3.2...v0.3.3) - 2025-12-19
 
 ### Other
