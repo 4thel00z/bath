@@ -84,6 +84,20 @@ pub fn generate_export_line(entry: &Entry, mode: OperationMode) -> String {
     export_assignment(var_name.as_ref(), &value, sep.as_ref(), mode)
 }
 
+/// Resolves the separator used to join a var's parts into its final value:
+/// the first stored entry's separator, falling back to `fallback` (typically
+/// the var def's separator) only when the var has no parts yet.
+///
+/// The Preview pane and export must share this resolution so the preview
+/// always predicts exactly what export emits, even when a def's separator
+/// was edited after entries were stored.
+pub fn join_separator(parts: &[Entry], fallback: &str) -> String {
+    parts
+        .first()
+        .map(|e| e.separator().into_owned())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 /// Generates the full export commands for a given profile.
 pub fn generate_full_export(profile: &EnvProfile, mode: OperationMode) -> String {
     // One export line per variable, with parts joined in the order they were added.
@@ -91,24 +105,21 @@ pub fn generate_full_export(profile: &EnvProfile, mode: OperationMode) -> String
     // This keeps editing at the parts level in storage/UI, but export happens at the
     // variable level (e.g. one PATH assignment).
     let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let mut groups: HashMap<String, Vec<Entry>> = HashMap::new();
 
     for entry in &profile.entries {
         let var = entry.var_name().into_owned();
-        let sep = entry.separator().into_owned();
         if !groups.contains_key(&var) {
             order.push(var.clone());
-            groups.insert(var.clone(), (sep, Vec::new()));
         }
-        if let Some((_sep, parts)) = groups.get_mut(&var) {
-            parts.push(entry_value(entry));
-        }
+        groups.entry(var).or_default().push(entry.clone());
     }
 
     let mut lines = Vec::new();
     for var in order {
-        if let Some((sep, parts)) = groups.remove(&var) {
-            let joined = parts.join(&sep);
+        if let Some(parts) = groups.remove(&var) {
+            let sep = join_separator(&parts, ":");
+            let joined = parts.iter().map(entry_value).collect::<Vec<_>>().join(&sep);
             lines.push(export_assignment(&var, &joined, &sep, mode));
         }
     }
@@ -127,34 +138,20 @@ pub fn export_profile(profile_name: &str, mode: OperationMode) -> Result<()> {
     Ok(())
 }
 
-/// Launches an interactive ratatui TUI to select a profile to export.
-/// When a profile is selected, its export commands (according to the given mode)
-/// are printed to stdout.
-pub fn interactive_export(mode: OperationMode) -> Result<()> {
-    use crossterm::event::{poll, read, Event, KeyCode};
-    use crossterm::execute;
-    use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-    };
-    use ratatui::backend::CrosstermBackend;
+type ExportTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
+
+/// Event loop of the export picker: draws the profile list and reads keys
+/// through the shared press-only helper (`tui::util::next_key_press`), so
+/// release/repeat events are dropped like in every other event loop.
+/// Returns the picked profile index, or `None` when cancelled (Esc/Ctrl+C).
+fn run_export_picker(
+    terminal: &mut ExportTerminal,
+    profiles: &[EnvProfile],
+) -> Result<Option<usize>> {
+    use crossterm::event::KeyCode;
     use ratatui::layout::{Constraint, Direction, Layout};
     use ratatui::style::Style;
     use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
-    use ratatui::Terminal;
-    use std::io::stdout;
-
-    let conn = db::establish_connection()?;
-    let profiles = db::load_all_profiles(&conn)?;
-    if profiles.is_empty() {
-        println!("No profiles available to export.");
-        return Ok(());
-    }
-
-    enable_raw_mode()?;
-    let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
 
     let mut list_state = ListState::default();
     list_state.select(Some(0));
@@ -179,45 +176,108 @@ pub fn interactive_export(mode: OperationMode) -> Result<()> {
             f.render_stateful_widget(list, chunks[1], &mut list_state);
         })?;
 
-        if poll(std::time::Duration::from_millis(200))? {
-            if let Event::Key(key) = read()? {
-                match key.code {
-                    KeyCode::Esc => {
-                        disable_raw_mode()?;
-                        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-                        terminal.show_cursor()?;
-                        return Ok(());
-                    }
-                    KeyCode::Down => {
-                        let i = match list_state.selected() {
-                            Some(i) if i >= profiles.len() - 1 => 0,
-                            Some(i) => i + 1,
-                            None => 0,
-                        };
-                        list_state.select(Some(i));
-                    }
-                    KeyCode::Up => {
-                        let i = match list_state.selected() {
-                            Some(0) | None => profiles.len() - 1,
-                            Some(i) => i - 1,
-                        };
-                        list_state.select(Some(i));
-                    }
-                    KeyCode::Enter => {
-                        if let Some(i) = list_state.selected() {
-                            let selected = &profiles[i];
-                            disable_raw_mode()?;
-                            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-                            terminal.show_cursor()?;
-                            export_profile(&selected.name, mode)?;
-                            return Ok(());
-                        }
-                    }
-                    _ => {}
+        if let Some(key) = crate::tui::util::next_key_press(std::time::Duration::from_millis(200))?
+        {
+            // Ctrl+C cancels like Esc so the global quit chord is never dead here.
+            if crate::tui::util::is_ctrl_c(&key) {
+                return Ok(None);
+            }
+            match key.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Down => {
+                    let i = match list_state.selected() {
+                        Some(i) if i >= profiles.len() - 1 => 0,
+                        Some(i) => i + 1,
+                        None => 0,
+                    };
+                    list_state.select(Some(i));
                 }
+                KeyCode::Up => {
+                    let i = match list_state.selected() {
+                        Some(0) | None => profiles.len() - 1,
+                        Some(i) => i - 1,
+                    };
+                    list_state.select(Some(i));
+                }
+                KeyCode::Enter => {
+                    if let Some(i) = list_state.selected() {
+                        return Ok(Some(i));
+                    }
+                }
+                _ => {}
             }
         }
     }
+}
+
+/// Best-effort terminal restore for the export picker: every step is
+/// attempted even when an earlier one fails, and the first error is reported
+/// afterwards (same pattern as `tui::app::restore_terminal`).
+fn restore_export_terminal(terminal: &mut ExportTerminal) -> Result<()> {
+    use crossterm::execute;
+    use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
+
+    let raw = disable_raw_mode();
+    let screen = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let cursor = terminal.show_cursor();
+    raw?;
+    screen?;
+    cursor?;
+    Ok(())
+}
+
+/// Launches an interactive ratatui TUI to select a profile to export.
+/// When a profile is selected, its export commands (according to the given mode)
+/// are printed to stdout.
+pub fn interactive_export(mode: OperationMode) -> Result<()> {
+    use crossterm::execute;
+    use crossterm::terminal::{
+        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    };
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::Terminal;
+    use std::io::stdout;
+
+    let conn = db::establish_connection()?;
+    let profiles = db::load_all_profiles(&conn)?;
+    if profiles.is_empty() {
+        println!("No profiles available to export.");
+        return Ok(());
+    }
+
+    enable_raw_mode()?;
+    let mut out = stdout();
+    // Between enable_raw_mode succeeding and the guarded picker below, an Err
+    // propagating via `?` would leave raw mode (and possibly the alternate
+    // screen) behind. Restore explicitly instead, same as tui::app::run.
+    if let Err(e) = execute!(out, EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        let _ = execute!(stdout(), LeaveAlternateScreen);
+        return Err(e.into());
+    }
+    let backend = CrosstermBackend::new(out);
+    let mut terminal = match Terminal::new(backend) {
+        Ok(terminal) => terminal,
+        Err(e) => {
+            let _ = disable_raw_mode();
+            let _ = execute!(stdout(), LeaveAlternateScreen);
+            return Err(e.into());
+        }
+    };
+
+    // Run the picker and always restore the terminal afterwards, even when
+    // the picker returned an error.
+    let picked = run_export_picker(&mut terminal, &profiles);
+    let restored = restore_export_terminal(&mut terminal);
+    let picked = picked?;
+    restored?;
+
+    // Print only after the alternate screen is left, so the output lands in
+    // the caller's scrollback instead of being wiped with the TUI.
+    if let Some(i) = picked {
+        export_profile(&profiles[i].name, mode)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -307,6 +367,55 @@ mod tests {
             .collect();
         assert_eq!(path_lines.len(), 1, "expected a single PATH export line");
         assert_eq!(path_lines[0], "export PATH=\"${PATH:+${PATH}:}/p1:/p2\";");
+    }
+
+    #[test]
+    fn join_separator_prefers_stored_entry_separator_over_def_separator() {
+        let parts = vec![Entry::CustomPart {
+            name: "FOO".to_string(),
+            value: "a".to_string(),
+            separator: ";".to_string(),
+        }];
+        assert_eq!(join_separator(&parts, ":"), ";");
+        assert_eq!(
+            join_separator(&[], ":"),
+            ":",
+            "with no stored parts, the def separator is the only choice"
+        );
+    }
+
+    #[test]
+    fn preview_join_predicts_export_when_def_and_entry_separators_disagree() {
+        // Entries stored with ';' while the (later-edited) def says ':'.
+        let entries = vec![
+            Entry::CustomPart {
+                name: "FOO".to_string(),
+                value: "a".to_string(),
+                separator: ";".to_string(),
+            },
+            Entry::CustomPart {
+                name: "FOO".to_string(),
+                value: "b".to_string(),
+                separator: ";".to_string(),
+            },
+        ];
+        let profile = EnvProfile {
+            name: "p".to_string(),
+            entries: entries.clone(),
+        };
+
+        // Mirror the Preview pane's separator resolution (def separator ':'
+        // as the fallback): the value it shows must be exactly what export
+        // emits.
+        let sep = join_separator(&entries, ":");
+        let shown = entries
+            .iter()
+            .map(entry_value)
+            .collect::<Vec<_>>()
+            .join(&sep);
+
+        let out = generate_full_export(&profile, OperationMode::Replace);
+        assert_eq!(out, format!("export FOO=\"{shown}\";"));
     }
 
     #[test]

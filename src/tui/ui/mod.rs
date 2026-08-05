@@ -2,6 +2,7 @@ pub mod detail;
 pub mod header;
 pub mod main_list;
 
+use crate::tui::commands;
 use crate::tui::state::{AppState, InputMode};
 use ratatui::{
     backend::Backend,
@@ -14,7 +15,8 @@ pub fn draw_main_ui<B: Backend>(f: &mut ratatui::Frame<B>, app: &mut AppState) {
     // Paint full background so terminal default doesn't bleed through.
     f.render_widget(Block::default().style(app.theme.background()), size);
 
-    let header_h = 3u16.min(size.height);
+    // Three header text lines plus the bottom border row.
+    let header_h = 4u16.min(size.height);
     let mut detail_h = (size.height / 3).max(7);
     detail_h = detail_h.min(size.height.saturating_sub(header_h));
 
@@ -36,9 +38,10 @@ pub fn draw_main_ui<B: Backend>(f: &mut ratatui::Frame<B>, app: &mut AppState) {
 
 fn draw_overlays<B: Backend>(f: &mut ratatui::Frame<B>, size: Rect, app: &mut AppState) {
     if matches!(app.input_mode, InputMode::Command) {
-        let sugg = app.command_suggestions.len().min(8);
-        let overlay_h = (sugg + 2) as u16; // prompt + suggestions
-        let overlay_h = overlay_h.min(size.height);
+        let total = app.command_suggestions.len();
+        let rows = total.min(commands::MAX_VISIBLE_SUGGESTIONS) as u16;
+        // Bordered prompt (3) + suggestion rows + list borders (2).
+        let overlay_h = (rows + 5).min(size.height);
         let overlay = Rect {
             x: size.x,
             y: size.y + size.height.saturating_sub(overlay_h),
@@ -50,7 +53,7 @@ fn draw_overlays<B: Backend>(f: &mut ratatui::Frame<B>, size: Rect, app: &mut Ap
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(0)].as_ref())
+            .constraints([Constraint::Length(3), Constraint::Min(0)].as_ref())
             .split(overlay);
 
         let prompt = Paragraph::new(format!(":{}", app.command_input))
@@ -63,18 +66,24 @@ fn draw_overlays<B: Backend>(f: &mut ratatui::Frame<B>, size: Rect, app: &mut Ap
             );
         f.render_widget(prompt, chunks[0]);
 
+        // Derive the visible row count from the area the list actually gets
+        // (minus its borders), so the scroll window always matches what is
+        // drawn and the highlighted entry is the one Enter executes.
+        let visible = chunks[1].height.saturating_sub(2) as usize;
+        let (start, highlight_row) =
+            commands::suggestion_window(app.command_selected, total, visible);
+
         let items: Vec<ListItem> = app
             .command_suggestions
             .iter()
-            .take(sugg)
+            .skip(start)
+            .take(visible)
             .map(|s| ListItem::new(s.clone()))
             .collect();
 
         let mut state = ListState::default();
         if !items.is_empty() {
-            state.select(Some(
-                app.command_selected.min(items.len().saturating_sub(1)),
-            ));
+            state.select(Some(highlight_row));
         }
 
         let list = List::new(items)

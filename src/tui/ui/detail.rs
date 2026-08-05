@@ -51,16 +51,17 @@ fn details_profiles(app: &AppState) -> String {
 
 fn details_vars(app: &AppState) -> String {
     let var = app
-        .selected_var_name
-        .clone()
+        .selected_var_name()
         .unwrap_or_else(|| "PATH".to_string());
     let parts = select::current_var_parts(app, &var);
-    let sep = app
+    let def_sep = app
         .var_options
         .iter()
         .find(|o| o.name == var)
         .map(|o| o.separator.clone())
         .unwrap_or_else(|| ":".to_string());
+    // Shared with export so the preview always predicts what export emits.
+    let sep = export::join_separator(&parts, &def_sep);
     let joined = parts
         .iter()
         .map(select::preview_value)
@@ -82,8 +83,7 @@ fn details_vars(app: &AppState) -> String {
 
 fn details_parts(app: &AppState) -> String {
     let var = app
-        .selected_var_name
-        .clone()
+        .selected_var_name()
         .unwrap_or_else(|| "PATH".to_string());
     let parts = select::current_var_parts(app, &var);
     let visible = select::visible_part_indices(app, &parts);

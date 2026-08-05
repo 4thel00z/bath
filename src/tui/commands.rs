@@ -26,6 +26,38 @@ fn all_commands() -> Vec<String> {
     ]
 }
 
+/// Maximum number of suggestion rows shown in the palette overlay.
+pub const MAX_VISIBLE_SUGGESTIONS: usize = 8;
+
+/// Clamp a palette selection index against the suggestion list length.
+///
+/// This is the single place selection clamping happens: input handling
+/// (Up/Down/Tab), rendering and execution all consult it, so the highlighted
+/// entry and the executed entry can never diverge.
+pub fn clamp_selection(selected: usize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        selected.min(len - 1)
+    }
+}
+
+/// Scroll window over `len` suggestions that always keeps the selection
+/// visible. Returns `(window_start, highlight_row)`: render suggestions
+/// `[window_start..window_start + visible]` and highlight `highlight_row`
+/// within that slice; `window_start + highlight_row` is the clamped
+/// selection.
+pub fn suggestion_window(selected: usize, len: usize, visible: usize) -> (usize, usize) {
+    if len == 0 || visible == 0 {
+        return (0, 0);
+    }
+    let selected = clamp_selection(selected, len);
+    let start = selected
+        .saturating_sub(visible - 1)
+        .min(len.saturating_sub(visible));
+    (start, selected - start)
+}
+
 pub fn refresh_command_suggestions(app: &mut AppState) {
     let input = app.command_input.trim_start();
     let mut suggestions = Vec::new();
@@ -57,21 +89,16 @@ pub fn refresh_command_suggestions(app: &mut AppState) {
     suggestions.sort();
     suggestions.dedup();
     app.command_suggestions = suggestions;
-    if app.command_suggestions.is_empty() {
-        app.command_selected = 0;
-    } else {
-        app.command_selected = app
-            .command_selected
-            .min(app.command_suggestions.len().saturating_sub(1));
-    }
+    app.command_selected = clamp_selection(app.command_selected, app.command_suggestions.len());
 }
 
 pub fn pick_command_to_execute(app: &AppState) -> String {
     let typed = app.command_input.trim().to_string();
+    let selected = clamp_selection(app.command_selected, app.command_suggestions.len());
     if typed.is_empty() {
         return app
             .command_suggestions
-            .get(app.command_selected)
+            .get(selected)
             .cloned()
             .unwrap_or_default();
     }
@@ -83,7 +110,7 @@ pub fn pick_command_to_execute(app: &AppState) -> String {
         return typed;
     }
     app.command_suggestions
-        .get(app.command_selected)
+        .get(selected)
         .cloned()
         .unwrap_or(typed)
 }
@@ -184,10 +211,68 @@ pub fn execute_command<B: Backend>(
             app.status = "Usage: theme <name>".to_string();
             return Ok(false);
         }
-        app.set_theme_preset(name, true)?;
-        app.status = format!("theme: {}", app.theme.name);
+        if app.set_theme_preset(name, true)? {
+            app.status = format!("theme: {}", app.theme.name);
+        } else {
+            app.status = format!("theme not found: {name}");
+        }
         return Ok(false);
     }
 
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_selection_clamps_to_last_index_and_zero_when_empty() {
+        assert_eq!(clamp_selection(0, 14), 0);
+        assert_eq!(clamp_selection(13, 14), 13);
+        assert_eq!(clamp_selection(20, 14), 13);
+        assert_eq!(clamp_selection(5, 0), 0);
+    }
+
+    #[test]
+    fn suggestion_window_keeps_selection_visible() {
+        // Selection inside the first window: no scroll.
+        assert_eq!(suggestion_window(0, 14, 8), (0, 0));
+        assert_eq!(suggestion_window(3, 14, 8), (0, 3));
+        assert_eq!(suggestion_window(7, 14, 8), (0, 7));
+        // Selection past the window scrolls so it stays visible.
+        assert_eq!(suggestion_window(8, 14, 8), (1, 7));
+        assert_eq!(suggestion_window(13, 14, 8), (6, 7));
+        // Out-of-range selection is clamped first.
+        assert_eq!(suggestion_window(50, 14, 8), (6, 7));
+        // Fewer suggestions than the window: nothing scrolls.
+        assert_eq!(suggestion_window(4, 5, 8), (0, 4));
+        // Degenerate cases must not panic or select anything.
+        assert_eq!(suggestion_window(3, 0, 8), (0, 0));
+        assert_eq!(suggestion_window(3, 14, 0), (0, 0));
+    }
+
+    #[test]
+    fn suggestion_window_start_plus_row_is_the_clamped_selection() {
+        for len in 1..20usize {
+            for sel in 0..25usize {
+                for vis in 1..10usize {
+                    let (start, row) = suggestion_window(sel, len, vis);
+                    assert_eq!(
+                        start + row,
+                        clamp_selection(sel, len),
+                        "sel={sel} len={len} vis={vis}"
+                    );
+                    assert!(
+                        row < vis,
+                        "highlight row must lie inside the window: sel={sel} len={len} vis={vis}"
+                    );
+                    assert!(
+                        start + vis.min(len) <= len,
+                        "window must not run past the list: sel={sel} len={len} vis={vis}"
+                    );
+                }
+            }
+        }
+    }
 }

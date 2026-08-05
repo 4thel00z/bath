@@ -1,4 +1,5 @@
-use crate::tui::state::AppState;
+use crate::tui::select;
+use crate::tui::state::{AppState, Holding};
 use crate::tui::view::View;
 use ratatui::{
     layout::Rect,
@@ -13,7 +14,8 @@ pub fn draw<B: ratatui::backend::Backend>(f: &mut ratatui::Frame<B>, area: Rect,
         .map(|p| p.name.as_str())
         .unwrap_or("<none>");
 
-    let var_name = app.selected_var_name.as_deref().unwrap_or("<none>");
+    let selected_var = app.selected_var_name();
+    let var_name = selected_var.as_deref().unwrap_or("<none>");
 
     let filter = active_filter(app);
     let filter_s = if filter.is_empty() {
@@ -22,8 +24,24 @@ pub fn draw<B: ratatui::backend::Backend>(f: &mut ratatui::Frame<B>, area: Rect,
         format!(" | Filter: {filter}")
     };
 
+    // Persistent indicator while something is held, independent of the
+    // transient status line.
+    let holding_s = match &app.holding {
+        Some(Holding::Part {
+            profile,
+            var,
+            entry,
+            ..
+        }) => format!(
+            " | HOLDING part '{}' from {profile}/{var}",
+            select::preview_value(entry)
+        ),
+        Some(Holding::Item(it)) => format!(" | HOLDING item '{}'", it.value),
+        None => String::new(),
+    };
+
     let context = format!(
-        "Profile: {profile_name} | View: {} | Var: {var_name}{}",
+        "Profile: {profile_name} | View: {} | Var: {var_name}{holding_s}{}",
         app.active_view.title(),
         filter_s
     );

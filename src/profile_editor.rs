@@ -1,5 +1,6 @@
+use crate::tui::util::{is_ctrl_c, next_key_press};
 use anyhow::Result;
-use crossterm::event::{poll, read, Event, KeyCode};
+use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{
     backend::Backend,
     layout::{Constraint, Layout, Rect},
@@ -25,19 +26,28 @@ pub fn edit_profile_name_dialog<B: Backend>(
                 .style(Style::default());
             f.render_widget(paragraph, area);
         })?;
-        if poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = read()? {
-                match key.code {
-                    KeyCode::Enter => return Ok(Some(name)),
-                    KeyCode::Esc => return Ok(None),
-                    KeyCode::Backspace => {
-                        name.pop();
+        if let Some(key) = next_key_press(Duration::from_millis(100))? {
+            // Ctrl+C cancels like Esc so the global quit chord is never dead here.
+            if is_ctrl_c(&key) {
+                return Ok(None);
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    // Reject empty/whitespace-only names: stay in the dialog
+                    // until the user types a real name or cancels with Esc.
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(Some(trimmed.to_string()));
                     }
-                    KeyCode::Char(c) => {
-                        name.push(c);
-                    }
-                    _ => {}
                 }
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Backspace => {
+                    name.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    name.push(c);
+                }
+                _ => {}
             }
         }
     }
@@ -84,13 +94,15 @@ pub fn confirm_dialog<B: Backend>(terminal: &mut Terminal<B>, message: &str) -> 
             .style(Style::default());
             f.render_widget(paragraph, area);
         })?;
-        if poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = read()? {
-                match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => return Ok(true),
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => return Ok(false),
-                    _ => {}
-                }
+        if let Some(key) = next_key_press(Duration::from_millis(100))? {
+            // Ctrl+C cancels like Esc so the global quit chord is never dead here.
+            if is_ctrl_c(&key) {
+                return Ok(false);
+            }
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => return Ok(true),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => return Ok(false),
+                _ => {}
             }
         }
     }

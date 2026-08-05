@@ -132,9 +132,33 @@ pub fn save_config(cfg: &BathConfig) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("."));
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
 
-    let text = toml::to_string_pretty(cfg).context("serialize config")?;
+    let existing = fs::read_to_string(&path).ok();
+    let text = render_config(existing.as_deref(), cfg)?;
     fs::write(&path, text).with_context(|| format!("write config {}", path.display()))?;
     Ok(())
+}
+
+/// Serialize `cfg` on top of the existing config text so that unknown
+/// top-level keys and sections a user added by hand survive a save. Only
+/// bath-owned keys are replaced. Comments are still dropped: the `toml`
+/// crate does not round-trip them.
+fn render_config(existing: Option<&str>, cfg: &BathConfig) -> Result<String> {
+    let mut table = existing
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .unwrap_or_default();
+
+    let fresh: toml::Table = toml::to_string_pretty(cfg)
+        .context("serialize config")?
+        .parse()
+        .context("reparse serialized config")?;
+
+    // Replace bath's own top-level keys wholesale; everything else survives.
+    table.remove("theme");
+    for (key, value) in fresh {
+        table.insert(key, value);
+    }
+
+    toml::to_string_pretty(&table).context("serialize config")
 }
 
 pub fn resolve_from_config(cfg: &BathConfig) -> Result<(Theme, String)> {
@@ -240,12 +264,22 @@ pub fn resolve_theme(preset: &str, overrides: Option<&ThemeSection>) -> Result<T
 }
 
 fn config_path() -> Option<PathBuf> {
-    let base = if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+    config_path_from(
+        std::env::var("XDG_CONFIG_HOME").ok(),
+        std::env::var("HOME").ok(),
+    )
+}
+
+fn config_path_from(xdg: Option<String>, home: Option<String>) -> Option<PathBuf> {
+    // A blank XDG_CONFIG_HOME/HOME would yield a cwd-relative config path,
+    // so treat empty (or whitespace-only) values as unset.
+    let xdg = xdg.filter(|s| !s.trim().is_empty());
+    let home = home.filter(|s| !s.trim().is_empty());
+
+    let base = if let Some(xdg) = xdg {
         PathBuf::from(xdg)
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".config")
     } else {
-        return None;
+        PathBuf::from(home?).join(".config")
     };
 
     Some(base.join("bath").join("config.toml"))
@@ -270,6 +304,12 @@ fn parse_css_color(s: &str) -> Result<Color> {
 
 fn parse_hex_color(hex: &str) -> Result<Color> {
     let hex = hex.trim();
+    // Validate before slicing: byte-slicing non-ASCII input (e.g. "ééé",
+    // which is 6 bytes) would panic on a char boundary. This also rejects
+    // signs/whitespace that `from_str_radix` would otherwise tolerate.
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow!("invalid hex color: #{hex}"));
+    }
     let (r, g, b) = match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16)?;
@@ -375,4 +415,139 @@ fn oklab_to_linear_srgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
 
 fn in_gamut(r: f64, g: f64, b: f64) -> bool {
     (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- parse_hex_color (F12) ------------------------------------------------
+
+    #[test]
+    fn parse_hex_color_rejects_multibyte_utf8_without_panicking() {
+        // 'é' is 2 bytes in UTF-8, so "ééé" is 6 bytes and used to reach the
+        // len-6 arm, where &hex[0..2] split a char boundary and panicked.
+        assert!(parse_hex_color("ééé").is_err());
+        assert!(parse_css_color("#ééé").is_err());
+        // 'é' + '0' is 3 bytes: the len-3 arm.
+        assert!(parse_hex_color("é0").is_err());
+        assert!(parse_hex_color("日本").is_err());
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_wrong_lengths() {
+        assert!(parse_hex_color("").is_err());
+        assert!(parse_hex_color("f").is_err());
+        assert!(parse_hex_color("ff").is_err());
+        assert!(parse_hex_color("ffff").is_err());
+        assert!(parse_hex_color("fffff").is_err());
+        assert!(parse_hex_color("fffffff").is_err());
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_invalid_digits() {
+        assert!(parse_hex_color("zzzzzz").is_err());
+        assert!(parse_hex_color("12345g").is_err());
+        assert!(parse_hex_color("ggg").is_err());
+        assert!(parse_hex_color("+1f2f3").is_err());
+    }
+
+    #[test]
+    fn parse_hex_color_parses_valid_forms() {
+        // Without '#': parse_hex_color receives the string already stripped.
+        assert_eq!(
+            parse_hex_color("a1b2c3").unwrap(),
+            Color::Rgb(0xa1, 0xb2, 0xc3)
+        );
+        assert_eq!(parse_hex_color("fff").unwrap(), Color::Rgb(255, 255, 255));
+        assert_eq!(parse_hex_color("000").unwrap(), Color::Rgb(0, 0, 0));
+        // With '#': the public entry point.
+        assert_eq!(
+            parse_css_color("#A1B2C3").unwrap(),
+            Color::Rgb(0xa1, 0xb2, 0xc3)
+        );
+        assert_eq!(parse_css_color("#fff").unwrap(), Color::Rgb(255, 255, 255));
+    }
+
+    // -- config_path (C8) -----------------------------------------------------
+
+    #[test]
+    fn config_path_treats_blank_xdg_config_home_as_unset() {
+        let home = Some("/home/u".to_string());
+        let expected = PathBuf::from("/home/u/.config/bath/config.toml");
+        assert_eq!(
+            config_path_from(Some(String::new()), home.clone()),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            config_path_from(Some("   ".to_string()), home),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn config_path_uses_xdg_config_home_when_set() {
+        assert_eq!(
+            config_path_from(Some("/xdg".to_string()), Some("/home/u".to_string())),
+            Some(PathBuf::from("/xdg/bath/config.toml"))
+        );
+    }
+
+    #[test]
+    fn config_path_is_none_without_usable_base() {
+        assert_eq!(config_path_from(None, None), None);
+        assert_eq!(config_path_from(Some(String::new()), None), None);
+    }
+
+    // -- render_config (C5) ---------------------------------------------------
+
+    #[test]
+    fn render_config_preserves_unknown_top_level_keys_and_sections() {
+        let existing =
+            "custom_key = 1\n\n[other_section]\nfoo = \"bar\"\n\n[theme]\npreset = \"forest\"\n";
+        let cfg = BathConfig {
+            theme: Some(ThemeSection {
+                preset: Some("nord".to_string()),
+                ..Default::default()
+            }),
+        };
+
+        let out = render_config(Some(existing), &cfg).unwrap();
+        let table: toml::Table = out.parse().unwrap();
+
+        assert_eq!(
+            table.get("custom_key").and_then(|v| v.as_integer()),
+            Some(1),
+            "unknown top-level keys must survive a save"
+        );
+        assert_eq!(
+            table
+                .get("other_section")
+                .and_then(|v| v.get("foo"))
+                .and_then(|v| v.as_str()),
+            Some("bar"),
+            "unknown sections must survive a save"
+        );
+        assert_eq!(
+            table
+                .get("theme")
+                .and_then(|v| v.get("preset"))
+                .and_then(|v| v.as_str()),
+            Some("nord"),
+            "bath's own theme section must be updated"
+        );
+    }
+
+    #[test]
+    fn render_config_without_existing_file_round_trips() {
+        let cfg = BathConfig {
+            theme: Some(ThemeSection {
+                preset: Some("nord".to_string()),
+                ..Default::default()
+            }),
+        };
+        let out = render_config(None, &cfg).unwrap();
+        let parsed: BathConfig = toml::from_str(&out).unwrap();
+        assert_eq!(parsed.theme.unwrap().preset.as_deref(), Some("nord"));
+    }
 }

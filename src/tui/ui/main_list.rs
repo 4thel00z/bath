@@ -98,14 +98,47 @@ fn draw_parts<B: ratatui::backend::Backend>(
     app: &mut AppState,
 ) {
     let var = app
-        .selected_var_name
-        .clone()
+        .selected_var_name()
         .unwrap_or_else(|| "PATH".to_string());
     let parts = select::current_var_parts(app, &var);
     let indices = select::visible_part_indices(app, &parts);
+    // Mark the part currently held for a deferred move (it stays in place
+    // until dropped). The row is found by equality with the held entry — the
+    // same relocation-by-value approach place_held_part uses — so reordering
+    // or deleting parts while holding never dims the wrong row: prefer the
+    // pick-time index while it still holds the same entry, fall back to the
+    // first equal entry, else show no marker. Display-only; placement logic
+    // is unaffected.
+    let held_pos = match &app.holding {
+        Some(crate::tui::state::Holding::Part {
+            profile,
+            var: held_var,
+            from,
+            entry,
+        }) if *held_var == var
+            && app
+                .profiles
+                .get(app.active_profile_index)
+                .map(|p| p.name.as_str())
+                == Some(profile.as_str()) =>
+        {
+            parts
+                .get(*from)
+                .filter(|e| *e == entry)
+                .map(|_| *from)
+                .or_else(|| parts.iter().position(|e| e == entry))
+        }
+        _ => None,
+    };
     let items: Vec<ListItem> = indices
         .iter()
-        .map(|i| ListItem::new(parts[*i].to_string()))
+        .map(|i| {
+            if held_pos == Some(*i) {
+                ListItem::new(format!("{} [held]", parts[*i])).style(app.theme.dim_text())
+            } else {
+                ListItem::new(parts[*i].to_string())
+            }
+        })
         .collect();
 
     select::clamp_list_state(&mut app.parts_list_state, items.len());
@@ -204,16 +237,17 @@ fn draw_preview<B: ratatui::backend::Backend>(
     app: &mut AppState,
 ) {
     let var = app
-        .selected_var_name
-        .clone()
+        .selected_var_name()
         .unwrap_or_else(|| "PATH".to_string());
     let parts = select::current_var_parts(app, &var);
-    let sep = app
+    let def_sep = app
         .var_options
         .iter()
         .find(|o| o.name == var)
         .map(|o| o.separator.clone())
         .unwrap_or_else(|| ":".to_string());
+    // Shared with export so the preview always predicts what export emits.
+    let sep = crate::export::join_separator(&parts, &def_sep);
     let joined = parts
         .iter()
         .map(select::preview_value)
@@ -235,8 +269,7 @@ fn draw_export<B: ratatui::backend::Backend>(
     app: &mut AppState,
 ) {
     let var = app
-        .selected_var_name
-        .clone()
+        .selected_var_name()
         .unwrap_or_else(|| "PATH".to_string());
     let profile = &app.profiles[app.active_profile_index];
     let full = crate::export::generate_full_export(profile, crate::export::OperationMode::Prepend);

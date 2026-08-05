@@ -1,9 +1,8 @@
 use crate::config::{Entry, PathEntry, VarKind};
 use crate::export::{self, OperationMode};
-use crate::tui::util::centered_rect;
+use crate::tui::util::{centered_rect, is_ctrl_c, next_key_press};
 use anyhow::Result;
-use crossterm::event;
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{
     backend::Backend,
     layout::{Constraint, Direction, Layout},
@@ -61,57 +60,57 @@ pub fn edit_var_parts_dialog<B: Backend>(
             f.render_widget(hint, chunks[1]);
         })?;
 
-        if event::poll(std::time::Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                match key.code {
-                    KeyCode::Esc => return Ok(None),
-                    KeyCode::Enter => return Ok(Some(parts)),
-                    KeyCode::Up => {
+        if let Some(key) = next_key_press(std::time::Duration::from_millis(100))? {
+            // Ctrl+C cancels like Esc so the global quit chord is never dead here.
+            if is_ctrl_c(&key) {
+                return Ok(None);
+            }
+            match key.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Enter => return Ok(Some(parts)),
+                KeyCode::Up => {
+                    selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if selected + 1 < parts.len() {
+                        selected += 1;
+                    }
+                }
+                KeyCode::Char('K') => {
+                    if selected > 0 && selected < parts.len() {
+                        parts.swap(selected - 1, selected);
                         selected = selected.saturating_sub(1);
                     }
-                    KeyCode::Down => {
-                        if selected + 1 < parts.len() {
-                            selected += 1;
-                        }
+                }
+                KeyCode::Char('J') => {
+                    if selected + 1 < parts.len() {
+                        parts.swap(selected, selected + 1);
+                        selected += 1;
                     }
-                    KeyCode::Char('K') => {
-                        if selected > 0 && selected < parts.len() {
-                            parts.swap(selected - 1, selected);
+                }
+                KeyCode::Char('d') => {
+                    if selected < parts.len() {
+                        parts.remove(selected);
+                        if selected >= parts.len() && selected > 0 {
                             selected = selected.saturating_sub(1);
                         }
                     }
-                    KeyCode::Char('J') => {
-                        if selected + 1 < parts.len() {
-                            parts.swap(selected, selected + 1);
-                            selected += 1;
-                        }
-                    }
-                    KeyCode::Char('d') => {
-                        if selected < parts.len() {
-                            parts.remove(selected);
-                            if selected >= parts.len() && selected > 0 {
-                                selected = selected.saturating_sub(1);
-                            }
-                        }
-                    }
-                    KeyCode::Char('a') => {
-                        let one = vec![var.clone()];
-                        if let Some(new_entry) = edit_env_var_dialog(terminal, &one, None)? {
-                            parts.push(new_entry);
-                            selected = parts.len().saturating_sub(1);
-                        }
-                    }
-                    KeyCode::Char('e') => {
-                        if selected < parts.len() {
-                            let one = vec![var.clone()];
-                            let current = parts.get(selected);
-                            if let Some(new_entry) = edit_env_var_dialog(terminal, &one, current)? {
-                                parts[selected] = new_entry;
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                KeyCode::Char('a') => {
+                    let one = vec![var.clone()];
+                    if let Some(new_entry) = edit_env_var_dialog(terminal, &one, None)? {
+                        parts.push(new_entry);
+                        selected = parts.len().saturating_sub(1);
+                    }
+                }
+                KeyCode::Char('e') if selected < parts.len() => {
+                    let one = vec![var.clone()];
+                    let current = parts.get(selected);
+                    if let Some(new_entry) = edit_env_var_dialog(terminal, &one, current)? {
+                        parts[selected] = new_entry;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -137,6 +136,8 @@ pub struct EnvVarEditorState {
     pub tool: String,
     pub active_input_field: usize,
     pub focus: FocusArea,
+    /// In-dialog message shown when a save attempt was rejected.
+    pub hint: Option<String>,
     last_search: String,
 }
 
@@ -152,7 +153,10 @@ impl EnvVarEditorState {
             version: String::new(),
             tool: String::new(),
             active_input_field: 0,
-            focus: FocusArea::Search,
+            // New entries start on the value/path field so typed text lands
+            // in the value instead of the search box (F15).
+            focus: FocusArea::Input,
+            hint: None,
             last_search: String::new(),
         };
 
@@ -219,6 +223,30 @@ impl EnvVarEditorState {
             self.filtered = self.all_options.clone();
         }
         self.selected = 0;
+    }
+
+    /// Builds the entry to save on Enter, or records a `hint` and returns
+    /// `None` when saving must be rejected.
+    pub fn try_build_entry(&mut self) -> Option<Entry> {
+        let opt = match self.filtered.get(self.selected) {
+            Some(opt) => opt.clone(),
+            None => {
+                self.hint = Some("no variable type selected".to_string());
+                return None;
+            }
+        };
+        // Never save an empty part: an empty PATH segment means the current
+        // directory in POSIX shells (F15).
+        let value_is_empty = if is_path_part(&opt) {
+            self.path.trim().is_empty()
+        } else {
+            self.input.trim().is_empty()
+        };
+        if value_is_empty {
+            self.hint = Some("value must not be empty".to_string());
+            return None;
+        }
+        Some(entry_from_state(&opt, self))
     }
 }
 
@@ -358,11 +386,15 @@ pub fn edit_env_var_dialog<B: Backend>(
                         ListItem::new(format!("{}{}: {}", indicator, title, values[i]))
                     })
                     .collect();
+                let title = match &state.hint {
+                    Some(h) => format!("Multi-field Input ({h})"),
+                    None => "Multi-field Input".to_string(),
+                };
                 let fields_list = List::new(field_items).block(
                     Block::default()
                         .borders(Borders::ALL)
                         .style(input_style)
-                        .title("Multi-field Input"),
+                        .title(title),
                 );
                 f.render_widget(fields_list, right_chunks[0]);
             } else {
@@ -372,7 +404,10 @@ pub fn edit_env_var_dialog<B: Backend>(
                     .get(state.selected)
                     .map(|opt| opt.name.clone())
                     .unwrap_or_else(|| "...".to_string());
-                let title = format!("Enter value for {}", current_type);
+                let title = match &state.hint {
+                    Some(h) => format!("Enter value for {current_type} ({h})"),
+                    None => format!("Enter value for {current_type}"),
+                };
                 let para = Paragraph::new(state.input.as_ref()).block(
                     Block::default()
                         .borders(Borders::ALL)
@@ -418,54 +453,59 @@ pub fn edit_env_var_dialog<B: Backend>(
             f.render_widget(preview_para, right_chunks[1]);
         })?;
 
-        if event::poll(std::time::Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                match key.code {
-                    KeyCode::Esc => return Ok(None),
-                    KeyCode::Enter => {
-                        let selected_opt = &state.filtered[state.selected];
-                        let entry = entry_from_state(selected_opt, &state);
+        if let Some(key) = next_key_press(std::time::Duration::from_millis(100))? {
+            // Ctrl+C cancels like Esc so the global quit chord is never dead here.
+            if is_ctrl_c(&key) {
+                return Ok(None);
+            }
+            state.hint = None;
+            match key.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Enter => {
+                    if let Some(entry) = state.try_build_entry() {
                         return Ok(Some(entry));
                     }
-                    KeyCode::Tab => {
-                        // Cycle focus among Search -> Options -> Input.
-                        state.focus = match state.focus {
-                            FocusArea::Search => FocusArea::Options,
-                            FocusArea::Options => FocusArea::Input,
-                            FocusArea::Input => FocusArea::Search,
-                        };
+                }
+                KeyCode::Tab => {
+                    // Cycle focus among Search -> Options -> Input.
+                    state.focus = match state.focus {
+                        FocusArea::Search => FocusArea::Options,
+                        FocusArea::Options => FocusArea::Input,
+                        FocusArea::Input => FocusArea::Search,
+                    };
+                }
+                KeyCode::Backspace => match state.focus {
+                    FocusArea::Search => {
+                        state.search.pop();
+                        state.update_filter();
                     }
-                    KeyCode::Backspace => match state.focus {
-                        FocusArea::Search => {
-                            state.search.pop();
-                            state.update_filter();
-                        }
-                        FocusArea::Options => {}
-                        FocusArea::Input => {
-                            if state
-                                .filtered
-                                .get(state.selected)
-                                .map(is_path_part)
-                                .unwrap_or(false)
-                            {
-                                match state.active_input_field {
-                                    0 => {
-                                        state.path.pop();
-                                    }
-                                    1 => {
-                                        state.version.pop();
-                                    }
-                                    2 => {
-                                        state.tool.pop();
-                                    }
-                                    _ => {}
+                    FocusArea::Options => {}
+                    FocusArea::Input => {
+                        if state
+                            .filtered
+                            .get(state.selected)
+                            .map(is_path_part)
+                            .unwrap_or(false)
+                        {
+                            match state.active_input_field {
+                                0 => {
+                                    state.path.pop();
                                 }
-                            } else {
-                                state.input.pop();
+                                1 => {
+                                    state.version.pop();
+                                }
+                                2 => {
+                                    state.tool.pop();
+                                }
+                                _ => {}
                             }
+                        } else {
+                            state.input.pop();
                         }
-                    },
-                    KeyCode::Char(c) => match state.focus {
+                    }
+                },
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    match state.focus {
                         FocusArea::Search => {
                             state.search.push(c);
                             state.update_filter();
@@ -488,47 +528,45 @@ pub fn edit_env_var_dialog<B: Backend>(
                                 state.input.push(c);
                             }
                         }
-                    },
-                    KeyCode::Up => match state.focus {
-                        FocusArea::Options => {
-                            if state.selected > 0 {
-                                state.selected -= 1;
-                            }
-                        }
-                        FocusArea::Input => {
-                            if state
-                                .filtered
-                                .get(state.selected)
-                                .map(is_path_part)
-                                .unwrap_or(false)
-                                && state.active_input_field > 0
-                            {
-                                state.active_input_field -= 1;
-                            }
-                        }
-                        _ => {}
-                    },
-                    KeyCode::Down => match state.focus {
-                        FocusArea::Options => {
-                            if state.selected < state.filtered.len().saturating_sub(1) {
-                                state.selected += 1;
-                            }
-                        }
-                        FocusArea::Input => {
-                            if state
-                                .filtered
-                                .get(state.selected)
-                                .map(is_path_part)
-                                .unwrap_or(false)
-                                && state.active_input_field < 2
-                            {
-                                state.active_input_field += 1;
-                            }
-                        }
-                        _ => {}
-                    },
-                    _ => {}
+                    }
                 }
+                KeyCode::Up => match state.focus {
+                    FocusArea::Options => {
+                        if state.selected > 0 {
+                            state.selected -= 1;
+                        }
+                    }
+                    FocusArea::Input
+                        if state
+                            .filtered
+                            .get(state.selected)
+                            .map(is_path_part)
+                            .unwrap_or(false)
+                            && state.active_input_field > 0 =>
+                    {
+                        state.active_input_field -= 1;
+                    }
+                    _ => {}
+                },
+                KeyCode::Down => match state.focus {
+                    FocusArea::Options => {
+                        if state.selected < state.filtered.len().saturating_sub(1) {
+                            state.selected += 1;
+                        }
+                    }
+                    FocusArea::Input
+                        if state
+                            .filtered
+                            .get(state.selected)
+                            .map(is_path_part)
+                            .unwrap_or(false)
+                            && state.active_input_field < 2 =>
+                    {
+                        state.active_input_field += 1;
+                    }
+                    _ => {}
+                },
+                _ => {}
             }
         }
     }
@@ -557,5 +595,51 @@ mod tests {
         // Subsequent draws call update_filter again; selection must not be reset.
         s.update_filter();
         assert_eq!(s.selected, 2);
+    }
+
+    // F15: a dialog opened for a NEW entry must start on the value/path
+    // field, not the search box, so typed text lands in the value.
+    #[test]
+    fn new_entry_dialog_starts_focused_on_input() {
+        let options = crate::tui::state::builtin_var_options();
+        let s = EnvVarEditorState::new(&options, None);
+        assert_eq!(s.focus, FocusArea::Input);
+    }
+
+    // F15: Enter must not save an empty path part; an empty PATH segment
+    // means the current directory in POSIX shells.
+    #[test]
+    fn try_build_entry_rejects_empty_path_part() {
+        let options = crate::tui::state::builtin_var_options();
+        let mut s = EnvVarEditorState::new(&options, None);
+        assert_eq!(s.filtered[s.selected].name, "PATH");
+        assert!(s.path.is_empty());
+        assert!(s.try_build_entry().is_none());
+        assert!(s.hint.is_some());
+    }
+
+    // F15: whitespace-only values are rejected like empty ones.
+    #[test]
+    fn try_build_entry_rejects_whitespace_only_value() {
+        let options = crate::tui::state::builtin_var_options();
+        let mut s = EnvVarEditorState::new(&options, None);
+        let cpath = s.filtered.iter().position(|o| o.name == "CPATH").unwrap();
+        s.selected = cpath;
+        s.input = "   ".to_string();
+        assert!(s.try_build_entry().is_none());
+        assert!(s.hint.is_some());
+    }
+
+    #[test]
+    fn try_build_entry_saves_non_empty_value() {
+        let options = crate::tui::state::builtin_var_options();
+        let mut s = EnvVarEditorState::new(&options, None);
+        let cpath = s.filtered.iter().position(|o| o.name == "CPATH").unwrap();
+        s.selected = cpath;
+        s.input = "/opt/include".to_string();
+        match s.try_build_entry() {
+            Some(Entry::CPath(v)) => assert_eq!(v, "/opt/include"),
+            other => panic!("expected CPath entry, got {other:?}"),
+        }
     }
 }
