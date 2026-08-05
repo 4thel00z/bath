@@ -24,6 +24,7 @@
 - **Interactive TUI**: edit variables with live preview of the resulting export output
 - **Export for shell eval**: print `export ...` statements for the selected profile
 - **Modes**: prepend/append/replace behavior per variable
+- **Crash-safe terminal**: raw mode and the alternate screen are always restored, even on errors or panics
 
 ## Installation
 
@@ -43,12 +44,14 @@ bath
 
 - **Views**: single active view with an always-visible bottom **Details** pane.
 - **Global keys**
-  - **`:`**: command palette (jump views / run commands)
-  - **`/`**: filter current view (live while typing, `Esc` cancels/clears)
+  - **`:`**: command palette (jump views / run commands; the suggestion list scrolls with your selection)
+  - **`/`**: filter current view (live while typing, `Enter` applies, `Esc` cancels/clears)
   - **`j`/`k`** or **Arrow keys**: move selection
+  - **`Enter`**: drill into the selection (e.g. a variable's parts)
+  - **`Tab`**: cycle through views
   - **`g`/`End`**: jump to bottom
   - **`G`/`Home`**: jump to top
-  - **`q`**: quit
+  - **`q`** / **`Ctrl+C`**: quit
 
 - **Common `:` commands**
   - **`:profiles` `:vars` `:parts` `:items` `:defs` `:preview` `:export` `:help`**
@@ -58,6 +61,18 @@ bath
   - **`:new-var`** (create a custom env var definition)
   - **`:new-item`** (create an item)
   - **`:quit`**
+
+- **Parts view** (a variable's entries)
+  - **`a`/`e`/`d`/`y`**: add / edit / delete / duplicate a part (scalar variables are guarded against gaining a second entry)
+  - **`J`/`K`**: reorder parts (disabled while a filter is active)
+  - **`m`**: pick up a part to move — a persistent **HOLDING** indicator appears and the part stays in place until you drop it with **`p`**, so quitting or pressing `Esc` mid-move never loses anything
+
+- **Profiles view**
+  - **`A`/`E`/`D`**: add / rename / delete a profile (duplicate and empty names are rejected)
+
+- **Dialogs**
+  - **`Ctrl+T`**: toggle the kind field (`t` types normally into text fields)
+  - **`Esc`**/**`Ctrl+C`**: cancel; empty values and separators are rejected on save
 
 - **Theming**
   - Config file: **`~/.config/bath/config.toml`** (or `$XDG_CONFIG_HOME/bath/config.toml`)
