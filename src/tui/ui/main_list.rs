@@ -1,9 +1,11 @@
 use crate::config::ItemKind;
+use crate::tui::highlight;
 use crate::tui::select;
 use crate::tui::state::AppState;
 use crate::tui::view::View;
 use ratatui::{
     layout::Rect,
+    text::{Span, Spans},
     widgets::{Block, Borders, List, ListItem, Paragraph},
 };
 
@@ -71,20 +73,37 @@ fn draw_vars<B: ratatui::backend::Backend>(
                 crate::config::VarKind::Scalar => "S",
                 crate::config::VarKind::List => "L",
             };
+            let select::VarSource::Known(m) = &r.source else {
+                return ListItem::new(format!(
+                    "{}  {:<18}  {:>3}  sep='{}'",
+                    badge, r.name, r.count, r.separator
+                ));
+            };
             ListItem::new(format!(
-                "{}  {:<18}  {:>3}  sep='{}'",
-                badge, r.name, r.count, r.separator
+                "{}  {:<18}    +  sep='{}'  {}",
+                badge,
+                r.name,
+                r.separator,
+                m.label()
             ))
+            .style(app.theme.dim_text())
         })
         .collect();
 
+    let has_known = rows
+        .iter()
+        .any(|r| matches!(r.source, select::VarSource::Known(_)));
+    let title = match has_known {
+        true => "Vars  (+ known var: Enter, then a to add a value)",
+        false => "Vars",
+    };
     select::clamp_list_state(&mut app.vars_list_state, items.len());
     let list = List::new(items)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(app.theme.border())
-                .title("Vars"),
+                .title(title),
         )
         .style(app.theme.text())
         .highlight_style(app.theme.list_highlight())
@@ -240,20 +259,32 @@ fn draw_preview<B: ratatui::backend::Backend>(
         .selected_var_name()
         .unwrap_or_else(|| "PATH".to_string());
     let parts = select::current_var_parts(app, &var);
-    let def_sep = app
-        .var_options
-        .iter()
-        .find(|o| o.name == var)
-        .map(|o| o.separator.clone())
-        .unwrap_or_else(|| ":".to_string());
     // Shared with export so the preview always predicts what export emits.
-    let sep = crate::export::join_separator(&parts, &def_sep);
+    let sep = select::var_separator(app, &var);
     let joined = parts
         .iter()
         .map(select::preview_value)
         .collect::<Vec<_>>()
         .join(&sep);
-    let text = format!("{var} = {joined}\n\n(parts: {})", parts.len());
+    let mut assignment = vec![
+        highlight::Token {
+            kind: highlight::TokenKind::Name,
+            text: var.clone(),
+        },
+        highlight::Token {
+            kind: highlight::TokenKind::Operator,
+            text: " = ".to_string(),
+        },
+    ];
+    assignment.extend(highlight::value_tokens(&joined, &sep));
+    let text = vec![
+        highlight::spans(assignment, &app.theme),
+        Spans::from(""),
+        Spans::from(Span::styled(
+            format!("(parts: {})", parts.len()),
+            app.theme.dim_text(),
+        )),
+    ];
     let p = Paragraph::new(text).style(app.theme.text()).block(
         Block::default()
             .borders(Borders::ALL)
@@ -277,7 +308,7 @@ fn draw_export<B: ratatui::backend::Backend>(
         .lines()
         .find(|l| l.starts_with(&format!("export {var}=")))
         .unwrap_or("");
-    let p = Paragraph::new(line.to_string())
+    let p = Paragraph::new(select::export_line_spans(app, line))
         .style(app.theme.text())
         .block(
             Block::default()

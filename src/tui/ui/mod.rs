@@ -3,10 +3,12 @@ pub mod header;
 pub mod main_list;
 
 use crate::tui::commands;
+use crate::tui::highlight;
 use crate::tui::state::{AppState, InputMode};
 use ratatui::{
     backend::Backend,
     layout::{Constraint, Direction, Layout, Rect},
+    text::Span,
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 
@@ -56,14 +58,22 @@ fn draw_overlays<B: Backend>(f: &mut ratatui::Frame<B>, size: Rect, app: &mut Ap
             .constraints([Constraint::Length(3), Constraint::Min(0)].as_ref())
             .split(overlay);
 
-        let prompt = Paragraph::new(format!(":{}", app.command_input))
-            .style(app.theme.text())
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(app.theme.border())
-                    .title("Command"),
-            );
+        let commands = commands::all_commands();
+        let mut line = highlight::spans(
+            highlight::command_tokens(
+                &app.command_input,
+                |c| commands.iter().any(|k| k == c),
+                |c, a| commands::is_known_argument(app, c, a),
+            ),
+            &app.theme,
+        );
+        line.0.insert(0, Span::styled(":", app.theme.dim_text()));
+        let prompt = Paragraph::new(line).style(app.theme.text()).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(app.theme.border())
+                .title("Command"),
+        );
         f.render_widget(prompt, chunks[0]);
 
         // Derive the visible row count from the area the list actually gets

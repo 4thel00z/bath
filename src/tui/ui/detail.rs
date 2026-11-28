@@ -4,6 +4,7 @@ use crate::tui::state::AppState;
 use crate::tui::view::View;
 use ratatui::{
     layout::Rect,
+    text::Spans,
     widgets::{Block, Borders, Paragraph},
 };
 
@@ -22,7 +23,16 @@ pub fn draw<B: ratatui::backend::Backend>(f: &mut ratatui::Frame<B>, area: Rect,
         }
     };
 
-    let p = Paragraph::new(text).style(app.theme.text()).block(
+    let lines: Vec<Spans> = text
+        .lines()
+        .map(|line| {
+            if line.starts_with("export ") {
+                return select::export_line_spans(app, line);
+            }
+            Spans::from(line.to_string())
+        })
+        .collect();
+    let p = Paragraph::new(lines).style(app.theme.text()).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(app.theme.border())
@@ -54,14 +64,8 @@ fn details_vars(app: &AppState) -> String {
         .selected_var_name()
         .unwrap_or_else(|| "PATH".to_string());
     let parts = select::current_var_parts(app, &var);
-    let def_sep = app
-        .var_options
-        .iter()
-        .find(|o| o.name == var)
-        .map(|o| o.separator.clone())
-        .unwrap_or_else(|| ":".to_string());
     // Shared with export so the preview always predicts what export emits.
-    let sep = export::join_separator(&parts, &def_sep);
+    let sep = select::var_separator(app, &var);
     let joined = parts
         .iter()
         .map(select::preview_value)

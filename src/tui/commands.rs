@@ -7,7 +7,7 @@ use anyhow::Result;
 use ratatui::backend::Backend;
 use ratatui::Terminal;
 
-fn all_commands() -> Vec<String> {
+pub fn all_commands() -> Vec<String> {
     vec![
         "quit".to_string(),
         "profiles".to_string(),
@@ -24,6 +24,16 @@ fn all_commands() -> Vec<String> {
         "new-item".to_string(),
         "help".to_string(),
     ]
+}
+
+/// Whether `argument` names something `command` accepts (a profile for
+/// `use`, a theme preset for `theme`).
+pub fn is_known_argument(app: &AppState, command: &str, argument: &str) -> bool {
+    match command {
+        "use" => app.profiles.iter().any(|p| p.name == argument),
+        "theme" => daisyui_themes::get(argument).is_some(),
+        _ => false,
+    }
 }
 
 /// Maximum number of suggestion rows shown in the palette overlay.
@@ -169,7 +179,7 @@ pub fn execute_command<B: Backend>(
         return Ok(false);
     }
     if cmd == "new-var" {
-        if let Some(def) = create_custom_var_dialog(terminal)? {
+        if let Some(def) = create_custom_var_dialog(terminal, &app.catalog)? {
             db::save_custom_var_def(&app.conn, &def)?;
             app.refresh_var_options()?;
             app.status = format!("saved var def: {}", def.name);

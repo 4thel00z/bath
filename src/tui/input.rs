@@ -140,7 +140,7 @@ fn handle_normal_key<B: Backend>(
 
         // Defs view actions
         KeyCode::Char('C') if app.active_view == View::Defs => {
-            if let Some(def) = dialogs::create_custom_var_dialog(terminal)? {
+            if let Some(def) = dialogs::create_custom_var_dialog(terminal, &app.catalog)? {
                 db::save_custom_var_def(&app.conn, &def)?;
                 app.refresh_var_options()?;
                 app.status = format!("saved var def: {}", def.name);
@@ -210,6 +210,7 @@ fn handle_normal_key<B: Backend>(
                 if let Some(it) = app.items.get(i).cloned() {
                     if let Some(e) = select::make_part_entry(app, &var, it.value) {
                         app.add_env_var(e)?;
+                        app.define_known_var(&var)?;
                         app.status = format!("dropped into {var}");
                     }
                 }
@@ -254,6 +255,7 @@ fn handle_normal_key<B: Backend>(
                                     }
                                 }
                             }
+                            app.define_known_var(&row.name)?;
                         }
                     }
                 }
@@ -274,6 +276,7 @@ fn handle_normal_key<B: Backend>(
                 } else {
                     app.add_env_var(new_entry)?;
                 }
+                app.define_known_var(&var)?;
                 app.status = format!("added part to {var}");
             }
         }
@@ -435,6 +438,7 @@ fn handle_normal_key<B: Backend>(
                         }
                     }
                 }
+                app.define_known_var(&var)?;
             }
         }
 
@@ -508,12 +512,19 @@ fn activate_selection(app: &mut AppState) {
         }
         View::Vars => {
             let rows = select::compute_var_rows(app);
-            if let Some(i) = app.vars_list_state.selected() {
-                if let Some(row) = rows.get(i) {
-                    app.active_view = View::Parts;
-                    app.status = format!("selected var: {}", row.name);
-                }
-            }
+            let Some(row) = app.vars_list_state.selected().and_then(|i| rows.get(i)) else {
+                return;
+            };
+            app.active_view = View::Parts;
+            let select::VarSource::Known(m) = &row.source else {
+                app.status = format!("selected var: {}", row.name);
+                return;
+            };
+            app.status = format!(
+                "{} ({}): press a to add a value; it is saved with the first one",
+                m.def.name,
+                m.label()
+            );
         }
         _ => {}
     }
@@ -685,6 +696,7 @@ mod tests {
             profile_list_state: ListState::default(),
             custom_var_defs: Vec::new(),
             var_options: builtin_var_options(),
+            catalog: crate::catalog::Catalog::builtin(),
             active_view: View::Vars,
             input_mode: InputMode::Normal,
             theme_preset: crate::tui::theme::default_preset().to_string(),

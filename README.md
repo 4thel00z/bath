@@ -24,6 +24,8 @@
 - **Interactive TUI**: edit variables with live preview of the resulting export output
 - **Export for shell eval**: print `export ...` statements for the selected profile
 - **Modes**: prepend/append/replace behavior per variable
+- **Known-var catalog**: ~220 env vars plus ~30 name patterns from AWS, Postgres, MySQL, Docker, Kubernetes, Go, Rust, Python, Node, Java, Terraform, GCP, Azure, Git and more, with their kind and separator filled in; extend it with your own
+- **Highlighting**: `export` lines, previews and the `:` command line are colored using the active theme
 - **Crash-safe terminal**: raw mode and the alternate screen are always restored, even on errors or panics
 
 ## Installation
@@ -62,6 +64,13 @@ bath
   - **`:new-item`** (create an item)
   - **`:quit`**
 
+- **Vars view**
+  - While filtering with **`/`**, known catalog vars you have not added yet appear as dimmed **`+`** rows tagged with their group (e.g. `/pg` lists `PGHOST`, `PGPORT`, …). A typed name that only matches a pattern (e.g. `PGFOO` via `PG*`) is offered too.
+  - **`Enter`** on a `+` row opens its parts; the var definition (with the catalog's kind and separator) is saved together with its first value, so browsing never leaves empty definitions behind.
+
+- **`:new-var` dialog**
+  - Typing a name suggests catalog matches (**`Up`/`Down`** to pick, **`Tab`** to complete); kind and separator are filled in from the catalog until you change them yourself.
+
 - **Parts view** (a variable's entries)
   - **`a`/`e`/`d`/`y`**: add / edit / delete / duplicate a part (scalar variables are guarded against gaining a second entry)
   - **`J`/`K`**: reorder parts (disabled while a filter is active)
@@ -85,6 +94,24 @@ preset = "dracula"
 # Optional overrides (accepts oklch(...) like DaisyUI, or #RRGGBB)
 primary = "oklch(75% 0.18 346)"
 base_100 = "#0b0f19"
+```
+
+- **Your own known vars**
+  - File: **`~/.config/bath/catalog.toml`** (or `$XDG_CONFIG_HOME/bath/catalog.toml`)
+  - Entries with the same `name` or `pattern` as a built-in one replace it; your patterns are tried before the built-in ones. Exact names always win over patterns. If the file cannot be parsed, bath starts with the built-in catalog and shows the error in the status line.
+  - Example:
+
+```toml
+[[var]]
+name = "ACME_API_TOKEN"
+kind = "scalar"
+group = "acme"
+
+[[var]]
+pattern = "ACME_*_HOSTS"   # `*` matches any characters
+kind = "list"
+separator = ","            # lists default to ":"
+group = "acme"
 ```
 
 - **Demo**

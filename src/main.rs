@@ -3,6 +3,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+mod catalog;
 mod config;
 mod db;
 mod export;

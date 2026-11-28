@@ -1,6 +1,16 @@
+use crate::catalog::CatalogMatch;
 use crate::config::{Entry, PathEntry, VarKind};
 use crate::tui::state::{AppState, EditorStyle, VarTypeOption};
 use ratatui::widgets::ListState;
+
+/// Where a Vars row comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VarSource {
+    /// A builtin, a saved def, or a var the profile already uses.
+    Defined,
+    /// A catalog entry shown while filtering; not yet a def.
+    Known(CatalogMatch),
+}
 
 #[derive(Clone)]
 pub struct VarRow {
@@ -8,6 +18,7 @@ pub struct VarRow {
     pub kind: VarKind,
     pub separator: String,
     pub count: usize,
+    pub source: VarSource,
 }
 
 pub fn clamp_list_state(state: &mut ListState, len: usize) {
@@ -36,6 +47,7 @@ pub fn compute_var_rows(app: &AppState) -> Vec<VarRow> {
                 kind: o.kind.clone(),
                 separator: o.separator.clone(),
                 count,
+                source: VarSource::Defined,
             }
         })
         .collect();
@@ -55,15 +67,50 @@ pub fn compute_var_rows(app: &AppState) -> Vec<VarRow> {
                 .iter()
                 .filter(|x| x.var_name().as_ref() == name)
                 .count(),
+            source: VarSource::Defined,
         });
     }
 
     rows.sort_by(|a, b| a.name.cmp(&b.name));
-    if !app.vars_filter.is_empty() {
-        let q = app.vars_filter.to_lowercase();
-        rows.retain(|r| r.name.to_lowercase().contains(&q));
+    if app.vars_filter.is_empty() {
+        return rows;
     }
+    let q = app.vars_filter.to_lowercase();
+    rows.retain(|r| r.name.to_lowercase().contains(&q));
+    let known = known_var_rows(app, &rows);
+    rows.extend(known);
     rows
+}
+
+/// Catalog rows for the current Vars filter that are not defined yet: every
+/// known name containing the filter, plus the filter itself when only a
+/// pattern matches it.
+fn known_var_rows(app: &AppState, defined: &[VarRow]) -> Vec<VarRow> {
+    let all_defined = |name: &str| {
+        defined.iter().any(|r| r.name == name) || app.var_options.iter().any(|o| o.name == name)
+    };
+    let typed = app.vars_filter.trim();
+    let mut names: Vec<String> = app
+        .catalog
+        .complete(typed)
+        .into_iter()
+        .map(|v| v.name.clone())
+        .collect();
+    if !names.iter().any(|n| n == typed) {
+        names.push(typed.to_string());
+    }
+    names
+        .into_iter()
+        .filter(|name| !all_defined(name))
+        .filter_map(|name| app.catalog.lookup(&name))
+        .map(|m| VarRow {
+            name: m.def.name.clone(),
+            kind: m.def.kind.clone(),
+            separator: m.def.separator.clone(),
+            count: 0,
+            source: VarSource::Known(m),
+        })
+        .collect()
 }
 
 pub fn current_var_parts(app: &AppState, var_name: &str) -> Vec<Entry> {
@@ -203,9 +250,32 @@ pub fn make_part_entry(app: &AppState, var_name: &str, value: String) -> Option<
     })
 }
 
+/// Separator export uses to join `var_name`'s parts in the active profile.
+pub fn var_separator(app: &AppState, var_name: &str) -> String {
+    let parts = current_var_parts(app, var_name);
+    crate::export::join_separator(&parts, &var_option_for(app, var_name).separator)
+}
+
+/// Highlighted line for `line`, using the separator of the var it exports.
+pub fn export_line_spans(app: &AppState, line: &str) -> ratatui::text::Spans<'static> {
+    let name = line
+        .strip_prefix("export ")
+        .and_then(|rest| rest.split_once('='))
+        .map(|(name, _)| name)
+        .unwrap_or_default();
+    let separator = var_separator(app, name);
+    crate::tui::highlight::spans(
+        crate::tui::highlight::export_tokens(line, &separator),
+        &app.theme,
+    )
+}
+
 pub fn var_option_for(app: &AppState, var_name: &str) -> VarTypeOption {
     if let Some(o) = app.var_options.iter().find(|o| o.name == var_name) {
         return o.clone();
+    }
+    if let Some(m) = app.catalog.lookup(var_name) {
+        return VarTypeOption::from_def(&m.def);
     }
     // Unknown: default to list/':' so it can accept items/parts.
     VarTypeOption {

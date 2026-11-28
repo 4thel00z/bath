@@ -1,0 +1,1319 @@
+# Built-in catalog of well-known environment variables.
+#
+# Each [[var]] has either `name` (an exact variable) or `pattern` (a glob where
+# `*` matches any run of characters). Exact names win over patterns; patterns
+# are tried top to bottom, so specific patterns come before generic ones.
+#
+# kind      = "scalar" | "list"
+# separator = joins list parts (defaults to ":" for lists)
+# group     = label shown next to suggestions
+#
+# Users extend or override this list in ~/.config/bath/catalog.toml.
+
+# --- AWS -------------------------------------------------------------------
+[[var]]
+name = "AWS_ACCESS_KEY_ID"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_SECRET_ACCESS_KEY"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_SESSION_TOKEN"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_REGION"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_DEFAULT_REGION"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_PROFILE"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_CONFIG_FILE"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_SHARED_CREDENTIALS_FILE"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_CA_BUNDLE"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_ENDPOINT_URL"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_DEFAULT_OUTPUT"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_PAGER"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_ROLE_ARN"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_ROLE_SESSION_NAME"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_WEB_IDENTITY_TOKEN_FILE"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_SDK_LOAD_CONFIG"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_MAX_ATTEMPTS"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+name = "AWS_RETRY_MODE"
+kind = "scalar"
+group = "aws"
+
+# --- PostgreSQL (libpq) ----------------------------------------------------
+[[var]]
+name = "PGHOST"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGHOSTADDR"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGPORT"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGDATABASE"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGUSER"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGPASSWORD"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGPASSFILE"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGSERVICE"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGSERVICEFILE"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGSSLMODE"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGSSLROOTCERT"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGSSLCERT"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGSSLKEY"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGAPPNAME"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGCONNECT_TIMEOUT"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGOPTIONS"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGDATA"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGTZ"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "PGCLIENTENCODING"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+name = "DATABASE_URL"
+kind = "scalar"
+group = "database"
+
+# --- MySQL -----------------------------------------------------------------
+[[var]]
+name = "MYSQL_HOST"
+kind = "scalar"
+group = "mysql"
+
+[[var]]
+name = "MYSQL_TCP_PORT"
+kind = "scalar"
+group = "mysql"
+
+[[var]]
+name = "MYSQL_UNIX_PORT"
+kind = "scalar"
+group = "mysql"
+
+[[var]]
+name = "MYSQL_PWD"
+kind = "scalar"
+group = "mysql"
+
+[[var]]
+name = "MYSQL_HISTFILE"
+kind = "scalar"
+group = "mysql"
+
+[[var]]
+name = "MYSQL_PS1"
+kind = "scalar"
+group = "mysql"
+
+[[var]]
+name = "MYSQL_TEST_LOGIN_FILE"
+kind = "scalar"
+group = "mysql"
+
+# --- Docker / Compose ------------------------------------------------------
+[[var]]
+name = "DOCKER_HOST"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+name = "DOCKER_CONTEXT"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+name = "DOCKER_CONFIG"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+name = "DOCKER_TLS_VERIFY"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+name = "DOCKER_CERT_PATH"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+name = "DOCKER_BUILDKIT"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+name = "DOCKER_DEFAULT_PLATFORM"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+name = "BUILDKIT_PROGRESS"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+name = "COMPOSE_FILE"
+kind = "list"
+separator = ":"
+group = "docker"
+
+[[var]]
+name = "COMPOSE_PROJECT_NAME"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+name = "COMPOSE_PROFILES"
+kind = "list"
+separator = ","
+group = "docker"
+
+# --- Kubernetes / Helm -----------------------------------------------------
+[[var]]
+name = "KUBECONFIG"
+kind = "list"
+separator = ":"
+group = "kubernetes"
+
+[[var]]
+name = "KUBE_EDITOR"
+kind = "scalar"
+group = "kubernetes"
+
+[[var]]
+name = "KUBECTL_EXTERNAL_DIFF"
+kind = "scalar"
+group = "kubernetes"
+
+[[var]]
+name = "HELM_NAMESPACE"
+kind = "scalar"
+group = "kubernetes"
+
+[[var]]
+name = "HELM_KUBECONTEXT"
+kind = "scalar"
+group = "kubernetes"
+
+[[var]]
+name = "HELM_CACHE_HOME"
+kind = "scalar"
+group = "kubernetes"
+
+[[var]]
+name = "HELM_CONFIG_HOME"
+kind = "scalar"
+group = "kubernetes"
+
+[[var]]
+name = "HELM_DATA_HOME"
+kind = "scalar"
+group = "kubernetes"
+
+# --- Go --------------------------------------------------------------------
+[[var]]
+name = "GOPATH"
+kind = "list"
+separator = ":"
+group = "go"
+
+[[var]]
+name = "GOROOT"
+kind = "scalar"
+group = "go"
+
+[[var]]
+name = "GOBIN"
+kind = "scalar"
+group = "go"
+
+[[var]]
+name = "GOOS"
+kind = "scalar"
+group = "go"
+
+[[var]]
+name = "GOARCH"
+kind = "scalar"
+group = "go"
+
+[[var]]
+name = "GOPROXY"
+kind = "list"
+separator = ","
+group = "go"
+
+[[var]]
+name = "GOPRIVATE"
+kind = "list"
+separator = ","
+group = "go"
+
+[[var]]
+name = "GONOPROXY"
+kind = "list"
+separator = ","
+group = "go"
+
+[[var]]
+name = "GONOSUMDB"
+kind = "list"
+separator = ","
+group = "go"
+
+[[var]]
+name = "GOFLAGS"
+kind = "list"
+separator = " "
+group = "go"
+
+[[var]]
+name = "GOCACHE"
+kind = "scalar"
+group = "go"
+
+[[var]]
+name = "GOMODCACHE"
+kind = "scalar"
+group = "go"
+
+[[var]]
+name = "GO111MODULE"
+kind = "scalar"
+group = "go"
+
+[[var]]
+name = "GOTOOLCHAIN"
+kind = "scalar"
+group = "go"
+
+[[var]]
+name = "CGO_ENABLED"
+kind = "scalar"
+group = "go"
+
+[[var]]
+name = "CGO_CFLAGS"
+kind = "list"
+separator = " "
+group = "go"
+
+[[var]]
+name = "CGO_LDFLAGS"
+kind = "list"
+separator = " "
+group = "go"
+
+# --- Rust ------------------------------------------------------------------
+[[var]]
+name = "CARGO_HOME"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+name = "CARGO_TARGET_DIR"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+name = "CARGO_BUILD_JOBS"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+name = "CARGO_INCREMENTAL"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+name = "CARGO_NET_GIT_FETCH_WITH_CLI"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+name = "RUSTUP_HOME"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+name = "RUSTUP_TOOLCHAIN"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+name = "RUSTFLAGS"
+kind = "list"
+separator = " "
+group = "rust"
+
+[[var]]
+name = "RUSTDOCFLAGS"
+kind = "list"
+separator = " "
+group = "rust"
+
+[[var]]
+name = "RUSTC_WRAPPER"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+name = "RUST_LOG"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+name = "RUST_BACKTRACE"
+kind = "scalar"
+group = "rust"
+
+# --- Python ----------------------------------------------------------------
+[[var]]
+name = "PYTHONPATH"
+kind = "list"
+separator = ":"
+group = "python"
+
+[[var]]
+name = "PYTHONHOME"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "PYTHONSTARTUP"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "PYTHONDONTWRITEBYTECODE"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "PYTHONUNBUFFERED"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "PYTHONWARNINGS"
+kind = "list"
+separator = ","
+group = "python"
+
+[[var]]
+name = "PYTHONBREAKPOINT"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "VIRTUAL_ENV"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "CONDA_PREFIX"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "PIP_INDEX_URL"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "PIP_EXTRA_INDEX_URL"
+kind = "list"
+separator = " "
+group = "python"
+
+[[var]]
+name = "PIP_REQUIRE_VIRTUALENV"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "UV_CACHE_DIR"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "UV_PYTHON"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "UV_INDEX_URL"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "POETRY_HOME"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "PYENV_ROOT"
+kind = "scalar"
+group = "python"
+
+[[var]]
+name = "PYENV_VERSION"
+kind = "scalar"
+group = "python"
+
+# --- Node.js ---------------------------------------------------------------
+[[var]]
+name = "NODE_PATH"
+kind = "list"
+separator = ":"
+group = "node"
+
+[[var]]
+name = "NODE_OPTIONS"
+kind = "list"
+separator = " "
+group = "node"
+
+[[var]]
+name = "NODE_ENV"
+kind = "scalar"
+group = "node"
+
+[[var]]
+name = "NODE_EXTRA_CA_CERTS"
+kind = "scalar"
+group = "node"
+
+[[var]]
+name = "NPM_CONFIG_PREFIX"
+kind = "scalar"
+group = "node"
+
+[[var]]
+name = "NPM_CONFIG_REGISTRY"
+kind = "scalar"
+group = "node"
+
+[[var]]
+name = "NPM_TOKEN"
+kind = "scalar"
+group = "node"
+
+[[var]]
+name = "NVM_DIR"
+kind = "scalar"
+group = "node"
+
+[[var]]
+name = "PNPM_HOME"
+kind = "scalar"
+group = "node"
+
+[[var]]
+name = "YARN_CACHE_FOLDER"
+kind = "scalar"
+group = "node"
+
+[[var]]
+name = "COREPACK_HOME"
+kind = "scalar"
+group = "node"
+
+# --- Java / Maven / Gradle -------------------------------------------------
+[[var]]
+name = "JAVA_HOME"
+kind = "scalar"
+group = "java"
+
+[[var]]
+name = "JAVA_OPTS"
+kind = "list"
+separator = " "
+group = "java"
+
+[[var]]
+name = "JDK_JAVA_OPTIONS"
+kind = "list"
+separator = " "
+group = "java"
+
+[[var]]
+name = "JAVA_TOOL_OPTIONS"
+kind = "list"
+separator = " "
+group = "java"
+
+[[var]]
+name = "CLASSPATH"
+kind = "list"
+separator = ":"
+group = "java"
+
+[[var]]
+name = "MAVEN_OPTS"
+kind = "list"
+separator = " "
+group = "java"
+
+[[var]]
+name = "MAVEN_HOME"
+kind = "scalar"
+group = "java"
+
+[[var]]
+name = "M2_HOME"
+kind = "scalar"
+group = "java"
+
+[[var]]
+name = "GRADLE_HOME"
+kind = "scalar"
+group = "java"
+
+[[var]]
+name = "GRADLE_USER_HOME"
+kind = "scalar"
+group = "java"
+
+[[var]]
+name = "GRADLE_OPTS"
+kind = "list"
+separator = " "
+group = "java"
+
+[[var]]
+name = "SDKMAN_DIR"
+kind = "scalar"
+group = "java"
+
+# --- Ruby ------------------------------------------------------------------
+[[var]]
+name = "GEM_HOME"
+kind = "scalar"
+group = "ruby"
+
+[[var]]
+name = "GEM_PATH"
+kind = "list"
+separator = ":"
+group = "ruby"
+
+[[var]]
+name = "BUNDLE_PATH"
+kind = "scalar"
+group = "ruby"
+
+[[var]]
+name = "RBENV_ROOT"
+kind = "scalar"
+group = "ruby"
+
+# --- Terraform -------------------------------------------------------------
+[[var]]
+name = "TF_LOG"
+kind = "scalar"
+group = "terraform"
+
+[[var]]
+name = "TF_LOG_PATH"
+kind = "scalar"
+group = "terraform"
+
+[[var]]
+name = "TF_DATA_DIR"
+kind = "scalar"
+group = "terraform"
+
+[[var]]
+name = "TF_WORKSPACE"
+kind = "scalar"
+group = "terraform"
+
+[[var]]
+name = "TF_CLI_ARGS"
+kind = "list"
+separator = " "
+group = "terraform"
+
+[[var]]
+name = "TF_INPUT"
+kind = "scalar"
+group = "terraform"
+
+[[var]]
+name = "TF_IN_AUTOMATION"
+kind = "scalar"
+group = "terraform"
+
+[[var]]
+name = "TF_PLUGIN_CACHE_DIR"
+kind = "scalar"
+group = "terraform"
+
+# --- Google Cloud ----------------------------------------------------------
+[[var]]
+name = "GOOGLE_APPLICATION_CREDENTIALS"
+kind = "scalar"
+group = "gcp"
+
+[[var]]
+name = "GOOGLE_CLOUD_PROJECT"
+kind = "scalar"
+group = "gcp"
+
+[[var]]
+name = "CLOUDSDK_CORE_PROJECT"
+kind = "scalar"
+group = "gcp"
+
+[[var]]
+name = "CLOUDSDK_COMPUTE_REGION"
+kind = "scalar"
+group = "gcp"
+
+[[var]]
+name = "CLOUDSDK_COMPUTE_ZONE"
+kind = "scalar"
+group = "gcp"
+
+[[var]]
+name = "CLOUDSDK_CONFIG"
+kind = "scalar"
+group = "gcp"
+
+[[var]]
+name = "CLOUDSDK_ACTIVE_CONFIG_NAME"
+kind = "scalar"
+group = "gcp"
+
+# --- Azure -----------------------------------------------------------------
+[[var]]
+name = "AZURE_CLIENT_ID"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+name = "AZURE_CLIENT_SECRET"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+name = "AZURE_TENANT_ID"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+name = "AZURE_SUBSCRIPTION_ID"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+name = "AZURE_CONFIG_DIR"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+name = "ARM_CLIENT_ID"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+name = "ARM_CLIENT_SECRET"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+name = "ARM_TENANT_ID"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+name = "ARM_SUBSCRIPTION_ID"
+kind = "scalar"
+group = "azure"
+
+# --- Git -------------------------------------------------------------------
+[[var]]
+name = "GIT_AUTHOR_NAME"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_AUTHOR_EMAIL"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_COMMITTER_NAME"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_COMMITTER_EMAIL"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_DIR"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_WORK_TREE"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_SSH_COMMAND"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_EDITOR"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_PAGER"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_CONFIG_GLOBAL"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_TERMINAL_PROMPT"
+kind = "scalar"
+group = "git"
+
+[[var]]
+name = "GIT_EXEC_PATH"
+kind = "scalar"
+group = "git"
+
+# --- XDG base directories --------------------------------------------------
+[[var]]
+name = "XDG_CONFIG_HOME"
+kind = "scalar"
+group = "xdg"
+
+[[var]]
+name = "XDG_DATA_HOME"
+kind = "scalar"
+group = "xdg"
+
+[[var]]
+name = "XDG_CACHE_HOME"
+kind = "scalar"
+group = "xdg"
+
+[[var]]
+name = "XDG_STATE_HOME"
+kind = "scalar"
+group = "xdg"
+
+[[var]]
+name = "XDG_RUNTIME_DIR"
+kind = "scalar"
+group = "xdg"
+
+[[var]]
+name = "XDG_DATA_DIRS"
+kind = "list"
+separator = ":"
+group = "xdg"
+
+[[var]]
+name = "XDG_CONFIG_DIRS"
+kind = "list"
+separator = ":"
+group = "xdg"
+
+# --- C/C++ build tooling (beyond the GCC builtins) -------------------------
+[[var]]
+name = "PKG_CONFIG_PATH"
+kind = "list"
+separator = ":"
+group = "build"
+
+[[var]]
+name = "PKG_CONFIG_LIBDIR"
+kind = "list"
+separator = ":"
+group = "build"
+
+[[var]]
+name = "CMAKE_PREFIX_PATH"
+kind = "list"
+separator = ":"
+group = "build"
+
+[[var]]
+name = "CMAKE_GENERATOR"
+kind = "scalar"
+group = "build"
+
+[[var]]
+name = "CMAKE_BUILD_TYPE"
+kind = "scalar"
+group = "build"
+
+[[var]]
+name = "CMAKE_BUILD_PARALLEL_LEVEL"
+kind = "scalar"
+group = "build"
+
+[[var]]
+name = "CMAKE_C_COMPILER_LAUNCHER"
+kind = "scalar"
+group = "build"
+
+[[var]]
+name = "CMAKE_CXX_COMPILER_LAUNCHER"
+kind = "scalar"
+group = "build"
+
+[[var]]
+name = "DYLD_LIBRARY_PATH"
+kind = "list"
+separator = ":"
+group = "build"
+
+[[var]]
+name = "DYLD_FALLBACK_LIBRARY_PATH"
+kind = "list"
+separator = ":"
+group = "build"
+
+[[var]]
+name = "MAKEFLAGS"
+kind = "list"
+separator = " "
+group = "build"
+
+[[var]]
+name = "CCACHE_DIR"
+kind = "scalar"
+group = "build"
+
+[[var]]
+name = "LD"
+kind = "scalar"
+group = "build"
+
+[[var]]
+name = "NM"
+kind = "scalar"
+group = "build"
+
+# --- Homebrew --------------------------------------------------------------
+[[var]]
+name = "HOMEBREW_PREFIX"
+kind = "scalar"
+group = "homebrew"
+
+[[var]]
+name = "HOMEBREW_NO_AUTO_UPDATE"
+kind = "scalar"
+group = "homebrew"
+
+[[var]]
+name = "HOMEBREW_NO_ANALYTICS"
+kind = "scalar"
+group = "homebrew"
+
+[[var]]
+name = "HOMEBREW_CASK_OPTS"
+kind = "list"
+separator = " "
+group = "homebrew"
+
+# --- Shell, locale, network ------------------------------------------------
+[[var]]
+name = "EDITOR"
+kind = "scalar"
+group = "shell"
+
+[[var]]
+name = "VISUAL"
+kind = "scalar"
+group = "shell"
+
+[[var]]
+name = "PAGER"
+kind = "scalar"
+group = "shell"
+
+[[var]]
+name = "SHELL"
+kind = "scalar"
+group = "shell"
+
+[[var]]
+name = "TERM"
+kind = "scalar"
+group = "shell"
+
+[[var]]
+name = "TZ"
+kind = "scalar"
+group = "shell"
+
+[[var]]
+name = "LC_ALL"
+kind = "scalar"
+group = "shell"
+
+[[var]]
+name = "LC_CTYPE"
+kind = "scalar"
+group = "shell"
+
+[[var]]
+name = "MANPATH"
+kind = "list"
+separator = ":"
+group = "shell"
+
+[[var]]
+name = "INFOPATH"
+kind = "list"
+separator = ":"
+group = "shell"
+
+[[var]]
+name = "HTTP_PROXY"
+kind = "scalar"
+group = "network"
+
+[[var]]
+name = "HTTPS_PROXY"
+kind = "scalar"
+group = "network"
+
+[[var]]
+name = "NO_PROXY"
+kind = "list"
+separator = ","
+group = "network"
+
+[[var]]
+name = "http_proxy"
+kind = "scalar"
+group = "network"
+
+[[var]]
+name = "https_proxy"
+kind = "scalar"
+group = "network"
+
+[[var]]
+name = "no_proxy"
+kind = "list"
+separator = ","
+group = "network"
+
+[[var]]
+name = "SSL_CERT_FILE"
+kind = "scalar"
+group = "network"
+
+[[var]]
+name = "SSL_CERT_DIR"
+kind = "list"
+separator = ":"
+group = "network"
+
+[[var]]
+name = "REQUESTS_CA_BUNDLE"
+kind = "scalar"
+group = "network"
+
+[[var]]
+name = "CURL_CA_BUNDLE"
+kind = "scalar"
+group = "network"
+
+# --- Patterns: type-bearing suffixes first ---------------------------------
+[[var]]
+pattern = "TF_CLI_ARGS_*"
+kind = "list"
+separator = " "
+group = "terraform"
+
+[[var]]
+pattern = "*FLAGS"
+kind = "list"
+separator = " "
+group = "build"
+
+[[var]]
+pattern = "*_OPTS"
+kind = "list"
+separator = " "
+
+[[var]]
+pattern = "*_OPTIONS"
+kind = "list"
+separator = " "
+
+[[var]]
+pattern = "*PATH"
+kind = "list"
+separator = ":"
+
+[[var]]
+pattern = "*_DIRS"
+kind = "list"
+separator = ":"
+
+# --- Patterns: tool prefixes -----------------------------------------------
+[[var]]
+pattern = "AWS_*"
+kind = "scalar"
+group = "aws"
+
+[[var]]
+pattern = "PG*"
+kind = "scalar"
+group = "postgres"
+
+[[var]]
+pattern = "MYSQL_*"
+kind = "scalar"
+group = "mysql"
+
+[[var]]
+pattern = "DOCKER_*"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+pattern = "COMPOSE_*"
+kind = "scalar"
+group = "docker"
+
+[[var]]
+pattern = "KUBE*"
+kind = "scalar"
+group = "kubernetes"
+
+[[var]]
+pattern = "HELM_*"
+kind = "scalar"
+group = "kubernetes"
+
+[[var]]
+pattern = "CARGO_*"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+pattern = "RUSTUP_*"
+kind = "scalar"
+group = "rust"
+
+[[var]]
+pattern = "PYTHON*"
+kind = "scalar"
+group = "python"
+
+[[var]]
+pattern = "PIP_*"
+kind = "scalar"
+group = "python"
+
+[[var]]
+pattern = "UV_*"
+kind = "scalar"
+group = "python"
+
+[[var]]
+pattern = "NPM_CONFIG_*"
+kind = "scalar"
+group = "node"
+
+[[var]]
+pattern = "NODE_*"
+kind = "scalar"
+group = "node"
+
+[[var]]
+pattern = "TF_VAR_*"
+kind = "scalar"
+group = "terraform"
+
+[[var]]
+pattern = "TF_*"
+kind = "scalar"
+group = "terraform"
+
+[[var]]
+pattern = "GOOGLE_*"
+kind = "scalar"
+group = "gcp"
+
+[[var]]
+pattern = "CLOUDSDK_*"
+kind = "scalar"
+group = "gcp"
+
+[[var]]
+pattern = "AZURE_*"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+pattern = "ARM_*"
+kind = "scalar"
+group = "azure"
+
+[[var]]
+pattern = "GIT_*"
+kind = "scalar"
+group = "git"
+
+[[var]]
+pattern = "XDG_*"
+kind = "scalar"
+group = "xdg"
+
+[[var]]
+pattern = "CMAKE_*"
+kind = "scalar"
+group = "build"
+
+[[var]]
+pattern = "HOMEBREW_*"
+kind = "scalar"
+group = "homebrew"

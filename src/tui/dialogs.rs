@@ -1,3 +1,4 @@
+use crate::catalog::Catalog;
 use crate::config::{CatalogItem, CustomVarDef, ItemKind, VarKind};
 use crate::tui::util::{centered_rect, is_ctrl_c, next_key_press};
 use anyhow::Result;
@@ -22,26 +23,41 @@ enum VarField {
     Separator,
 }
 
-struct CustomVarDialogState {
+const MAX_NAME_SUGGESTIONS: usize = 6;
+
+struct CustomVarDialogState<'a> {
+    catalog: &'a Catalog,
     name: String,
     kind: VarKind,
     separator: String,
     field: VarField,
     hint: Option<String>,
+    suggestions: Vec<String>,
+    picked: usize,
+    browsed: bool,
+    origin: Option<String>,
+    kind_touched: bool,
 }
 
-impl CustomVarDialogState {
-    fn new() -> Self {
+impl<'a> CustomVarDialogState<'a> {
+    fn new(catalog: &'a Catalog) -> Self {
         Self {
+            catalog,
             name: String::new(),
             kind: VarKind::List,
             separator: ":".to_string(),
             field: VarField::Name,
             hint: None,
+            suggestions: Vec::new(),
+            picked: 0,
+            browsed: false,
+            origin: None,
+            kind_touched: false,
         }
     }
 
     fn toggle_kind(&mut self) {
+        self.kind_touched = true;
         self.kind = match self.kind {
             VarKind::Scalar => VarKind::List,
             VarKind::List => VarKind::Scalar,
@@ -49,6 +65,53 @@ impl CustomVarDialogState {
         if self.kind == VarKind::List && self.separator.is_empty() {
             self.separator = ":".to_string();
         }
+    }
+
+    /// Recompute suggestions and, until the user edits kind or separator,
+    /// infer both from the catalog.
+    fn refresh_from_name(&mut self) {
+        self.suggestions = self
+            .catalog
+            .complete(&self.name)
+            .into_iter()
+            .take(MAX_NAME_SUGGESTIONS)
+            .map(|v| v.name.clone())
+            .collect();
+        self.picked = 0;
+        self.browsed = false;
+        let found = self.catalog.lookup(self.name.trim());
+        self.origin = found.as_ref().map(|m| m.label());
+        if self.kind_touched {
+            return;
+        }
+        let Some(m) = found else {
+            self.kind = VarKind::List;
+            self.separator = ":".to_string();
+            return;
+        };
+        self.kind = m.def.kind;
+        self.separator = m.def.separator;
+    }
+
+    /// Tab on the name field completes the picked suggestion when it extends
+    /// what was typed, or when the user picked it with Up/Down; returns false
+    /// when there is nothing to complete.
+    fn complete_name(&mut self) -> bool {
+        let Some(pick) = self.suggestions.get(self.picked).cloned() else {
+            return false;
+        };
+        if pick == self.name {
+            return false;
+        }
+        let extends_typed = pick
+            .to_lowercase()
+            .starts_with(&self.name.trim().to_lowercase());
+        if !self.browsed && !extends_typed {
+            return false;
+        }
+        self.name = pick;
+        self.refresh_from_name();
+        true
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> DialogAction<CustomVarDef> {
@@ -79,11 +142,24 @@ impl CustomVarDialogState {
                 })
             }
             KeyCode::Tab => {
+                if self.field == VarField::Name && self.complete_name() {
+                    return DialogAction::Continue;
+                }
                 self.field = match self.field {
                     VarField::Name => VarField::Kind,
                     VarField::Kind => VarField::Separator,
                     VarField::Separator => VarField::Name,
                 };
+                DialogAction::Continue
+            }
+            KeyCode::Up if self.field == VarField::Name => {
+                self.picked = self.picked.saturating_sub(1);
+                self.browsed = true;
+                DialogAction::Continue
+            }
+            KeyCode::Down if self.field == VarField::Name => {
+                self.picked = (self.picked + 1).min(self.suggestions.len().saturating_sub(1));
+                self.browsed = true;
                 DialogAction::Continue
             }
             // Kind toggling lives on Ctrl+T so bare 't'/'T' reach the focused
@@ -99,11 +175,13 @@ impl CustomVarDialogState {
                 match self.field {
                     VarField::Name => {
                         self.name.pop();
+                        self.refresh_from_name();
                     }
                     VarField::Kind => {}
                     VarField::Separator => {
                         if self.kind == VarKind::List {
                             self.separator.pop();
+                            self.kind_touched = true;
                         }
                     }
                 }
@@ -111,11 +189,15 @@ impl CustomVarDialogState {
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 match self.field {
-                    VarField::Name => self.name.push(c),
+                    VarField::Name => {
+                        self.name.push(c);
+                        self.refresh_from_name();
+                    }
                     VarField::Kind => {}
                     VarField::Separator => {
                         if self.kind == VarKind::List {
                             self.separator.push(c);
+                            self.kind_touched = true;
                         }
                     }
                 }
@@ -128,14 +210,16 @@ impl CustomVarDialogState {
 
 pub fn create_custom_var_dialog<B: Backend>(
     terminal: &mut Terminal<B>,
+    catalog: &Catalog,
 ) -> Result<Option<CustomVarDef>> {
-    let mut st = CustomVarDialogState::new();
+    let mut st = CustomVarDialogState::new(catalog);
 
     loop {
         terminal.draw(|f| {
-            let area = centered_rect(70, 35, f.size());
+            let area = centered_rect(70, 50, f.size());
+            f.render_widget(Clear, area);
             let title =
-                "Create custom env var (Tab: next, Ctrl+T: toggle kind, Enter: save, Esc: cancel)";
+                "Create custom env var (Tab: complete/next, Ctrl+T: toggle kind, Enter: save, Esc: cancel)";
             let block = Block::default().borders(Borders::ALL).title(title);
 
             let kind_s = match st.kind {
@@ -161,6 +245,16 @@ pub fn create_custom_var_dialog<B: Backend>(
                 "{name_prefix}Name: {}\n{kind_prefix}Kind: {kind_s}\n{sep_line}\n\nNote: list vars are edited as parts; export joins parts using Separator.",
                 st.name
             );
+            if let Some(origin) = &st.origin {
+                text.push_str(&format!("\nKnown: {origin} (kind and separator filled in)"));
+            }
+            if st.field == VarField::Name && !st.suggestions.is_empty() {
+                text.push_str("\n\nSuggestions (Up/Down: pick, Tab: complete)");
+                for (i, s) in st.suggestions.iter().enumerate() {
+                    let marker = if i == st.picked { "» " } else { "  " };
+                    text.push_str(&format!("\n{marker}{s}"));
+                }
+            }
             if let Some(h) = &st.hint {
                 text.push_str(&format!("\n\n{h}"));
             }
@@ -397,10 +491,97 @@ mod tests {
         }
     }
 
+    fn builtin_catalog() -> &'static Catalog {
+        static CATALOG: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+        CATALOG.get_or_init(Catalog::builtin)
+    }
+
+    #[test]
+    fn var_dialog_fills_kind_and_separator_from_catalog() {
+        let mut st = CustomVarDialogState::new(builtin_catalog());
+        type_str(|k| drop(st.handle_key(k)), "PGHOST");
+        assert_eq!(st.kind, VarKind::Scalar);
+        assert_eq!(st.origin.as_deref(), Some("postgres"));
+        match st.handle_key(press(KeyCode::Enter)) {
+            DialogAction::Save(def) => {
+                assert_eq!(def.kind, VarKind::Scalar);
+                assert_eq!(def.separator, "");
+            }
+            _ => panic!("expected save"),
+        }
+    }
+
+    #[test]
+    fn var_dialog_tab_completes_then_moves_on() {
+        let mut st = CustomVarDialogState::new(builtin_catalog());
+        type_str(|k| drop(st.handle_key(k)), "no_pro");
+        assert_eq!(st.suggestions.first().map(String::as_str), Some("NO_PROXY"));
+        st.handle_key(press(KeyCode::Tab));
+        assert_eq!(st.name, "NO_PROXY");
+        assert_eq!(st.kind, VarKind::List);
+        assert_eq!(st.separator, ",");
+        assert!(st.field == VarField::Name);
+        st.handle_key(press(KeyCode::Tab));
+        assert!(st.field == VarField::Kind);
+    }
+
+    #[test]
+    fn var_dialog_tab_keeps_custom_name_that_only_appears_inside_suggestions() {
+        let mut st = CustomVarDialogState::new(builtin_catalog());
+        type_str(|k| drop(st.handle_key(k)), "HOST");
+        assert!(!st.suggestions.is_empty());
+        st.handle_key(press(KeyCode::Tab));
+        assert_eq!(st.name, "HOST");
+        assert!(st.field == VarField::Kind);
+    }
+
+    #[test]
+    fn var_dialog_tab_takes_browsed_suggestion_even_if_not_a_prefix() {
+        let mut st = CustomVarDialogState::new(builtin_catalog());
+        type_str(|k| drop(st.handle_key(k)), "HOST");
+        let second = st.suggestions[1].clone();
+        st.handle_key(press(KeyCode::Down));
+        st.handle_key(press(KeyCode::Tab));
+        assert_eq!(st.name, second);
+    }
+
+    #[test]
+    fn var_dialog_down_picks_next_suggestion() {
+        let mut st = CustomVarDialogState::new(builtin_catalog());
+        type_str(|k| drop(st.handle_key(k)), "PGSSL");
+        let second = st.suggestions[1].clone();
+        st.handle_key(press(KeyCode::Down));
+        st.handle_key(press(KeyCode::Tab));
+        assert_eq!(st.name, second);
+    }
+
+    #[test]
+    fn var_dialog_keeps_manual_kind_when_name_changes() {
+        let mut st = CustomVarDialogState::new(builtin_catalog());
+        st.handle_key(ctrl('t'));
+        assert_eq!(st.kind, VarKind::Scalar);
+        type_str(|k| drop(st.handle_key(k)), "GOPATH");
+        assert_eq!(st.kind, VarKind::Scalar);
+    }
+
+    #[test]
+    fn var_dialog_resets_to_default_when_name_stops_matching() {
+        let mut st = CustomVarDialogState::new(builtin_catalog());
+        type_str(|k| drop(st.handle_key(k)), "PGHOST");
+        assert_eq!(st.kind, VarKind::Scalar);
+        for _ in 0.."PGHOST".len() {
+            st.handle_key(press(KeyCode::Backspace));
+        }
+        type_str(|k| drop(st.handle_key(k)), "MYLIST");
+        assert_eq!(st.kind, VarKind::List);
+        assert_eq!(st.separator, ":");
+        assert_eq!(st.origin, None);
+    }
+
     // F10: bare 't'/'T' must be typed into the focused field, not toggle kind.
     #[test]
     fn var_dialog_types_t_into_name_instead_of_toggling_kind() {
-        let mut st = CustomVarDialogState::new();
+        let mut st = CustomVarDialogState::new(builtin_catalog());
         type_str(|k| drop(st.handle_key(k)), "PYTHONPATH");
         assert_eq!(st.name, "PYTHONPATH");
         assert_eq!(st.kind, VarKind::List);
@@ -410,9 +591,9 @@ mod tests {
     // a dead key inside a modal loop.
     #[test]
     fn var_dialog_ctrl_c_cancels() {
-        let mut st = CustomVarDialogState::new();
+        let mut st = CustomVarDialogState::new(builtin_catalog());
         assert!(matches!(st.handle_key(ctrl('c')), DialogAction::Cancel));
-        let mut st = CustomVarDialogState::new();
+        let mut st = CustomVarDialogState::new(builtin_catalog());
         assert!(matches!(st.handle_key(ctrl('C')), DialogAction::Cancel));
     }
 
@@ -427,7 +608,7 @@ mod tests {
     // F10: the kind toggle stays available on Ctrl+T.
     #[test]
     fn var_dialog_ctrl_t_toggles_kind() {
-        let mut st = CustomVarDialogState::new();
+        let mut st = CustomVarDialogState::new(builtin_catalog());
         assert!(matches!(st.handle_key(ctrl('t')), DialogAction::Continue));
         assert_eq!(st.kind, VarKind::Scalar);
         assert!(matches!(st.handle_key(ctrl('T')), DialogAction::Continue));
@@ -437,7 +618,7 @@ mod tests {
     // C3: an empty List separator must not be saved; the dialog stays open.
     #[test]
     fn var_dialog_rejects_empty_list_separator() {
-        let mut st = CustomVarDialogState::new();
+        let mut st = CustomVarDialogState::new(builtin_catalog());
         type_str(|k| drop(st.handle_key(k)), "MYLIST");
         st.separator.clear();
         assert!(matches!(
@@ -449,7 +630,7 @@ mod tests {
 
     #[test]
     fn var_dialog_saves_valid_list_var() {
-        let mut st = CustomVarDialogState::new();
+        let mut st = CustomVarDialogState::new(builtin_catalog());
         type_str(|k| drop(st.handle_key(k)), "MYLIST");
         match st.handle_key(press(KeyCode::Enter)) {
             DialogAction::Save(def) => {

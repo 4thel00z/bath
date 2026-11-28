@@ -1,7 +1,8 @@
 use crate::tui::daisyui_themes;
 use crate::tui::daisyui_themes::ColorScheme;
+use crate::tui::highlight::TokenKind;
 use anyhow::{anyhow, Context, Result};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -101,6 +102,23 @@ impl Theme {
         Style::default()
             .fg(self.colors.base_content)
             .bg(self.colors.base_100)
+    }
+
+    pub fn token(&self, kind: TokenKind) -> Style {
+        let fg = match kind {
+            TokenKind::Plain | TokenKind::Value => return self.text(),
+            TokenKind::Operator => return self.dim_text(),
+            TokenKind::Keyword => self.colors.secondary,
+            TokenKind::Name | TokenKind::Command => self.colors.primary,
+            TokenKind::Separator => self.colors.warning,
+            TokenKind::Reference | TokenKind::Argument => self.colors.accent,
+            TokenKind::Error => self.colors.error,
+        };
+        let style = Style::default().fg(fg).bg(self.colors.base_100);
+        if matches!(kind, TokenKind::Keyword | TokenKind::Command) {
+            return style.add_modifier(Modifier::BOLD);
+        }
+        style
     }
 }
 
@@ -264,13 +282,23 @@ pub fn resolve_theme(preset: &str, overrides: Option<&ThemeSection>) -> Result<T
 }
 
 fn config_path() -> Option<PathBuf> {
-    config_path_from(
+    config_dir().map(|dir| dir.join("config.toml"))
+}
+
+/// Directory holding bath's user files (`config.toml`, `catalog.toml`).
+pub fn config_dir() -> Option<PathBuf> {
+    config_dir_from(
         std::env::var("XDG_CONFIG_HOME").ok(),
         std::env::var("HOME").ok(),
     )
 }
 
+#[cfg(test)]
 fn config_path_from(xdg: Option<String>, home: Option<String>) -> Option<PathBuf> {
+    config_dir_from(xdg, home).map(|dir| dir.join("config.toml"))
+}
+
+fn config_dir_from(xdg: Option<String>, home: Option<String>) -> Option<PathBuf> {
     // A blank XDG_CONFIG_HOME/HOME would yield a cwd-relative config path,
     // so treat empty (or whitespace-only) values as unset.
     let xdg = xdg.filter(|s| !s.trim().is_empty());
@@ -282,7 +310,7 @@ fn config_path_from(xdg: Option<String>, home: Option<String>) -> Option<PathBuf
         PathBuf::from(home?).join(".config")
     };
 
-    Some(base.join("bath").join("config.toml"))
+    Some(base.join("bath"))
 }
 
 fn parse_css_color(s: &str) -> Result<Color> {

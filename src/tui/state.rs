@@ -1,3 +1,4 @@
+use crate::catalog::Catalog;
 use crate::config::{CatalogItem, CustomVarDef, Entry, EnvProfile, VarKind};
 use crate::db;
 use crate::tui::theme::{BathConfig, Theme};
@@ -72,6 +73,20 @@ pub struct VarTypeOption {
     pub kind: VarKind,
     pub separator: String,
     pub editor: EditorStyle,
+}
+
+impl VarTypeOption {
+    pub fn from_def(def: &CustomVarDef) -> VarTypeOption {
+        VarTypeOption {
+            name: def.name.clone(),
+            kind: def.kind.clone(),
+            separator: def.separator.clone(),
+            editor: match def.kind {
+                VarKind::Scalar => EditorStyle::Single,
+                VarKind::List => EditorStyle::PartsList,
+            },
+        }
+    }
 }
 
 pub fn builtin_var_options() -> Vec<VarTypeOption> {
@@ -209,6 +224,7 @@ pub struct AppState {
     pub profile_list_state: ListState,
     pub custom_var_defs: Vec<CustomVarDef>,
     pub var_options: Vec<VarTypeOption>,
+    pub catalog: Catalog,
 
     // UI state
     pub active_view: View,
@@ -250,6 +266,7 @@ impl AppState {
                         .unwrap();
                 (theme, crate::tui::theme::default_preset().to_string())
             });
+        let (catalog, catalog_warning) = Catalog::load();
         let mut profiles = db::load_all_profiles(&conn)?;
         if profiles.is_empty() {
             let default = EnvProfile::new("default");
@@ -274,6 +291,7 @@ impl AppState {
             profile_list_state,
             custom_var_defs: Vec::new(),
             var_options: Vec::new(),
+            catalog,
 
             active_view: View::Vars,
             input_mode: InputMode::Normal,
@@ -297,7 +315,7 @@ impl AppState {
             command_selected: 0,
             search_target: View::Vars,
 
-            status: String::new(),
+            status: catalog_warning.unwrap_or_default(),
             holding: None,
 
             items: Vec::new(),
@@ -362,15 +380,7 @@ impl AppState {
         self.custom_var_defs = db::load_custom_var_defs(&self.conn)?;
         let mut opts = builtin_var_options();
         for d in &self.custom_var_defs {
-            let opt = VarTypeOption {
-                name: d.name.clone(),
-                kind: d.kind.clone(),
-                separator: d.separator.clone(),
-                editor: match d.kind {
-                    VarKind::Scalar => EditorStyle::Single,
-                    VarKind::List => EditorStyle::PartsList,
-                },
-            };
+            let opt = VarTypeOption::from_def(d);
             // One option per var name: a custom def shadows a builtin of the
             // same name instead of producing a duplicate Vars row.
             if let Some(existing) = opts.iter_mut().find(|o| o.name == opt.name) {
@@ -381,6 +391,36 @@ impl AppState {
         }
         self.var_options = opts;
         Ok(())
+    }
+
+    /// Save `def` as a custom var def and keep it selected in the Vars view.
+    pub fn define_var(&mut self, def: &CustomVarDef) -> Result<()> {
+        db::save_custom_var_def(&self.conn, def)?;
+        self.refresh_var_options()?;
+        let rows = crate::tui::select::compute_var_rows(self);
+        if let Some(i) = rows.iter().position(|r| r.name == def.name) {
+            self.vars_list_state.select(Some(i));
+        }
+        Ok(())
+    }
+
+    /// Save the catalog definition of `var` once the active profile uses it,
+    /// if it is known but not defined yet.
+    pub fn define_known_var(&mut self, var: &str) -> Result<()> {
+        if self.var_options.iter().any(|o| o.name == var) {
+            return Ok(());
+        }
+        let used = self.profiles[self.active_profile_index]
+            .entries
+            .iter()
+            .any(|e| e.var_name() == var);
+        if !used {
+            return Ok(());
+        }
+        let Some(m) = self.catalog.lookup(var) else {
+            return Ok(());
+        };
+        self.define_var(&m.def)
     }
 
     // CRUD for environment variables (active profile)
@@ -682,6 +722,7 @@ mod tests {
             profile_list_state: ListState::default(),
             custom_var_defs: Vec::new(),
             var_options: builtin_var_options(),
+            catalog: Catalog::builtin(),
             active_view: View::Vars,
             input_mode: InputMode::Normal,
             theme_preset: crate::tui::theme::default_preset().to_string(),
@@ -1143,6 +1184,119 @@ mod tests {
             1,
             "the Vars list must show one row per var name"
         );
+        Ok(())
+    }
+
+    fn known_rows(app: &AppState) -> Vec<crate::tui::select::VarRow> {
+        crate::tui::select::compute_var_rows(app)
+            .into_iter()
+            .filter(|r| matches!(r.source, crate::tui::select::VarSource::Known(_)))
+            .collect()
+    }
+
+    #[test]
+    fn vars_view_shows_no_catalog_rows_without_filter() {
+        let app = test_app(&["default"]);
+        assert!(known_rows(&app).is_empty());
+    }
+
+    #[test]
+    fn vars_filter_lists_known_catalog_vars_after_defined_ones() {
+        let mut app = test_app(&["default"]);
+        app.vars_filter = "pg".to_string();
+        let rows = crate::tui::select::compute_var_rows(&app);
+        let known = known_rows(&app);
+        assert!(known.iter().any(|r| r.name == "PGHOST"));
+        let first_known = rows
+            .iter()
+            .position(|r| matches!(r.source, crate::tui::select::VarSource::Known(_)))
+            .expect("known rows present");
+        assert!(rows[..first_known]
+            .iter()
+            .all(|r| r.source == crate::tui::select::VarSource::Defined));
+    }
+
+    #[test]
+    fn vars_filter_offers_pattern_match_for_typed_name() {
+        let mut app = test_app(&["default"]);
+        app.vars_filter = "PGFOO".to_string();
+        let known = known_rows(&app);
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].name, "PGFOO");
+        assert_eq!(known[0].kind, VarKind::Scalar);
+    }
+
+    #[test]
+    fn vars_filter_skips_catalog_names_already_defined() -> Result<()> {
+        let mut app = test_app(&["default"]);
+        app.define_var(&CustomVarDef {
+            name: "PGHOST".to_string(),
+            kind: VarKind::Scalar,
+            separator: String::new(),
+        })?;
+        app.vars_filter = "PGHOST".to_string();
+        let rows = crate::tui::select::compute_var_rows(&app);
+        assert_eq!(rows.iter().filter(|r| r.name == "PGHOST").count(), 1);
+        assert!(known_rows(&app).iter().all(|r| r.name != "PGHOST"));
+        Ok(())
+    }
+
+    #[test]
+    fn known_var_is_saved_only_once_it_gets_a_value() -> Result<()> {
+        let mut app = test_app(&["default"]);
+        app.vars_filter = "PGHOST".to_string();
+
+        app.define_known_var("PGHOST")?;
+        assert!(db::load_custom_var_defs(&app.conn)?.is_empty());
+
+        app.replace_var_parts(
+            "PGHOST",
+            vec![Entry::CustomScalar {
+                name: "PGHOST".to_string(),
+                value: "localhost".to_string(),
+            }],
+        )?;
+        app.define_known_var("PGHOST")?;
+
+        let saved = db::load_custom_var_defs(&app.conn)?;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].kind, VarKind::Scalar);
+        assert_eq!(app.selected_var_name().as_deref(), Some("PGHOST"));
+        Ok(())
+    }
+
+    #[test]
+    fn define_known_var_ignores_unknown_and_defined_vars() -> Result<()> {
+        let mut app = test_app(&["default"]);
+        app.add_env_var(Entry::CustomScalar {
+            name: "SOMETHING_RANDOM".to_string(),
+            value: "x".to_string(),
+        })?;
+        app.add_env_var(Entry::CC("clang".to_string()))?;
+        app.define_known_var("SOMETHING_RANDOM")?;
+        app.define_known_var("CC")?;
+        assert!(db::load_custom_var_defs(&app.conn)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn define_var_persists_and_selects_the_new_row() -> Result<()> {
+        let mut app = test_app(&["default"]);
+        app.vars_filter = "GOPATH".to_string();
+        let row = known_rows(&app)
+            .into_iter()
+            .next()
+            .expect("GOPATH is known");
+        let crate::tui::select::VarSource::Known(m) = row.source else {
+            panic!("expected known row");
+        };
+        app.define_var(&m.def)?;
+
+        let saved = db::load_custom_var_defs(&app.conn)?;
+        assert!(saved
+            .iter()
+            .any(|d| d.name == "GOPATH" && d.kind == VarKind::List && d.separator == ":"));
+        assert_eq!(app.selected_var_name().as_deref(), Some("GOPATH"));
         Ok(())
     }
 
