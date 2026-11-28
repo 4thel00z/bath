@@ -255,7 +255,7 @@ pub fn execute(app: &mut AppState, line: &str) -> Result<Action> {
         Command::Goto(tab) => app.tab = tab,
         Command::AddVar => goto_new_line(app, Tab::Env),
         Command::AddItem => input::open_item_prompt(app, false),
-        Command::AddDef => input::open_def_prompt(app, false),
+        Command::AddDef => input::open_draft(app, false),
         Command::AddProfile => {
             app.overlay = Some(Overlay::Prompt {
                 action: PromptAction::Add,

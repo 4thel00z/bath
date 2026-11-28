@@ -1,4 +1,5 @@
 use crate::config::{CatalogItem, CustomVarDef, Entry, EnvProfile, ItemKind, VarKind};
+use crate::history::Change;
 use anyhow::Result;
 use rusqlite::{params, types::Type, Connection};
 use std::env;
@@ -39,6 +40,14 @@ pub fn initialize_db(conn: &Connection) -> Result<()> {
             program TEXT,
             version TEXT,
             tags TEXT NOT NULL
+        )",
+        [],
+    )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY,
+            at INTEGER NOT NULL,
+            change TEXT NOT NULL
         )",
         [],
     )?;
@@ -203,6 +212,30 @@ pub fn delete_custom_var_def(conn: &Connection, name: &str) -> Result<()> {
 pub fn delete_profile(conn: &Connection, name: &str) -> Result<()> {
     conn.execute("DELETE FROM profiles WHERE name = ?1", params![name])?;
     Ok(())
+}
+
+/// Record an applied def change; sets its id.
+pub fn save_change(conn: &Connection, change: &mut Change) -> Result<()> {
+    conn.execute(
+        "INSERT INTO history (at, change) VALUES (?1, ?2)",
+        params![change.at, serde_json::to_string(change)?],
+    )?;
+    change.id = Some(conn.last_insert_rowid());
+    Ok(())
+}
+
+/// Recorded def changes, newest first.
+pub fn load_history(conn: &Connection) -> Result<Vec<Change>> {
+    let mut stmt = conn.prepare("SELECT id, change FROM history ORDER BY id DESC")?;
+    let rows = stmt.query_map([], |row| {
+        let id: i64 = row.get(0)?;
+        let json: String = row.get(1)?;
+        let mut change: Change = serde_json::from_str(&json)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(e)))?;
+        change.id = Some(id);
+        Ok(change)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 #[cfg(test)]

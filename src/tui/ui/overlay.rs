@@ -158,8 +158,6 @@ fn draw_prompt<B: Backend>(
         PromptAction::Duplicate(i) => format!(" copy {} as ", app.profiles[*i].name),
         PromptAction::AddItem => " new value: value  # tag, tag ".to_string(),
         PromptAction::EditItem(_) => " edit value: value  # tag, tag ".to_string(),
-        PromptAction::AddDef => " new def: NAME list ':' or NAME value ".to_string(),
-        PromptAction::EditDef(_) => " edit def: NAME list ':' or NAME value ".to_string(),
     };
     let width = (input.chars().count() as u16 + 4).max(64);
     let area = centered(width.min(size.width), 3, size);
