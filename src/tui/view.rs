@@ -37,7 +37,7 @@ impl Tab {
     }
 
     pub fn is_buffer(self) -> bool {
-        matches!(self, Tab::Env | Tab::Library | Tab::Defs)
+        self == Tab::Env
     }
 }
 

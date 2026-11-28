@@ -46,9 +46,9 @@ bath
 - **Everywhere**
   - **`Tab`** / **`Shift+Tab`**: next / previous tab (`Tab` accepts an open completion first)
   - **`Alt+1`…`Alt+6`**: jump to a tab
-  - **`Ctrl+P`**: commands (also `:` outside the text tabs)
-  - **`Ctrl+S`**: save the current tab
-  - **`Ctrl+Q`** / **`Ctrl+C`**: quit; asks first when a tab has unsaved changes (marked `●`)
+  - **`Ctrl+P`**: commands (also `:` outside the env tab)
+  - **`Ctrl+S`**: save the env tab (profiles, library and defs save each change right away)
+  - **`Ctrl+Q`** / **`Ctrl+C`**: quit; asks first when the env tab has unsaved changes (marked `●`)
 
 - **The env tab** edits the active profile as text:
 
@@ -67,13 +67,13 @@ ACME [list ','] = a,b
   - Saving with errors does not write anything and jumps to the first bad line.
 
 - **Profiles tab**: **`Enter`** use, **`a`** add, **`e`** rename, **`y`** duplicate (name prefilled as `<name>-copy`), **`d`** delete, **`/`** filter. Blank and taken names are rejected, and the last profile is kept.
-- **Library tab**: values you reuse, one per line, with optional tags (`/opt/llvm/bin  # llvm, clang`). The side pane lists the profiles that use the value on the cursor line.
-- **Defs tab**: your variable definitions, `NAME  list  ','` or `NAME  value`. Deleting a def that a profile still uses is refused. The side pane lists the catalog (**`Ctrl+F`** filters it).
+- **Library tab**: a list of values you reuse, with optional tags. **`a`** add, **`e`**/**`Enter`** edit, **`d`** delete, **`y`** copy, **`/`** filter by value or tag. Add and edit take one line: `/opt/llvm/bin  # llvm, clang`. The side pane lists the profiles that use the selected value.
+- **Defs tab**: a list of your variable definitions. **`a`** add, **`e`**/**`Enter`** edit, **`d`** delete, **`/`** filter. Add and edit take one line: `NAME  list  ','` or `NAME  value`. Deleting or renaming a def that a profile still uses is refused. The side pane lists the catalog, filtered by the same `/` query.
 - **Export tab**: the shell output for the active profile; **`m`** cycles prepend/append/replace, **`y`** copies it to the clipboard (OSC 52), and unsaved env changes appear as a diff.
 
 - **Commands** (`Ctrl+P`; aliases separated by `/`)
   - `add-var`/`new-var`/`av`, `add-item`/`new-item`/`ai`, `add-def`/`new-def`/`ad`, `add-profile`/`new-profile`/`ap`
-  - `rm`/`del` `[VAR]`: remove a var from the env file, or the line/profile under the cursor
+  - `rm`/`del` `[VAR]`: remove a var from the env file, or the selected value, def or profile
   - `use`/`switch <profile>`, `dup`, `rename`, `save`/`w`, `theme <name>`, `q`/`quit`/`exit`
   - `env`, `profiles`, `library`/`lib`/`items`, `defs`, `export`, `help`
 

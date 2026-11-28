@@ -32,11 +32,17 @@ pub enum PromptAction {
     Add,
     Rename(usize),
     Duplicate(usize),
+    AddItem,
+    EditItem(usize),
+    AddDef,
+    EditDef(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     DeleteProfile(usize),
+    DeleteItem(usize),
+    DeleteDef(usize),
     UseProfile(usize),
     Quit,
 }
@@ -44,7 +50,8 @@ pub enum ConfirmAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterTarget {
     Profiles,
-    Known,
+    Library,
+    Defs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,11 +145,12 @@ pub struct AppState {
 
     pub tab: Tab,
     pub env: TextBuffer,
-    pub library: TextBuffer,
-    pub defs: TextBuffer,
     pub profile_list: ListState,
+    pub library_list: ListState,
+    pub defs_list: ListState,
     pub profiles_filter: String,
-    pub known_filter: String,
+    pub library_filter: String,
+    pub defs_filter: String,
     pub export_mode: OperationMode,
     pub scroll: u16,
 
@@ -177,8 +185,6 @@ impl AppState {
             db::save_profile(&conn, &default)?;
             profiles.push(default);
         }
-        let mut profile_list = ListState::default();
-        profile_list.select(Some(0));
         let mut app = AppState {
             conn,
             profiles,
@@ -192,11 +198,12 @@ impl AppState {
             config,
             tab: Tab::Env,
             env: TextBuffer::default(),
-            library: TextBuffer::default(),
-            defs: TextBuffer::default(),
-            profile_list,
+            profile_list: first_row(),
+            library_list: first_row(),
+            defs_list: first_row(),
             profiles_filter: String::new(),
-            known_filter: String::new(),
+            library_filter: String::new(),
+            defs_filter: String::new(),
             export_mode: OperationMode::Prepend,
             scroll: 0,
             overlay: None,
@@ -207,8 +214,6 @@ impl AppState {
         app.refresh_defs()?;
         app.items = db::load_items(&app.conn)?;
         app.load_env();
-        app.load_library();
-        app.load_defs();
         Ok(app)
     }
 
@@ -277,67 +282,29 @@ impl AppState {
         self.completion = None;
     }
 
-    pub fn load_library(&mut self) {
-        self.library.reset(listfiles::format_library(&self.items));
-    }
-
-    pub fn load_defs(&mut self) {
-        self.defs
-            .reset(listfiles::format_defs(&self.custom_var_defs));
-    }
-
     pub fn parse_env(&self) -> Parsed {
         envfile::parse(self.env.lines(), |n| self.resolve(n))
     }
 
     pub fn buffer(&self, tab: Tab) -> Option<&TextBuffer> {
-        match tab {
-            Tab::Env => Some(&self.env),
-            Tab::Library => Some(&self.library),
-            Tab::Defs => Some(&self.defs),
-            _ => None,
+        if tab != Tab::Env {
+            return None;
         }
+        Some(&self.env)
     }
 
     pub fn buffer_mut(&mut self, tab: Tab) -> Option<&mut TextBuffer> {
-        match tab {
-            Tab::Env => Some(&mut self.env),
-            Tab::Library => Some(&mut self.library),
-            Tab::Defs => Some(&mut self.defs),
-            _ => None,
+        if tab != Tab::Env {
+            return None;
         }
+        Some(&mut self.env)
     }
 
     pub fn modified_tabs(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        if self.env.is_modified() {
-            out.push(self.env_title());
+        if !self.env.is_modified() {
+            return Vec::new();
         }
-        if self.library.is_modified() {
-            out.push("library".to_string());
-        }
-        if self.defs.is_modified() {
-            out.push("defs".to_string());
-        }
-        out
-    }
-
-    pub fn revert(&mut self, tab: Tab) {
-        match tab {
-            Tab::Env => self.load_env(),
-            Tab::Library => self.load_library(),
-            Tab::Defs => self.load_defs(),
-            _ => {}
-        }
-    }
-
-    pub fn save(&mut self, tab: Tab) -> Result<SaveOutcome> {
-        match tab {
-            Tab::Env => self.save_env(),
-            Tab::Library => self.save_library(),
-            Tab::Defs => self.save_defs(),
-            _ => Ok(SaveOutcome::Unchanged),
-        }
+        vec![self.env_title()]
     }
 
     pub fn save_env(&mut self) -> Result<SaveOutcome> {
@@ -373,43 +340,75 @@ impl AppState {
         db::save_profile(&self.conn, profile)?;
         let name = profile.name.clone();
         self.load_env();
-        if !self.defs.is_modified() {
-            self.load_defs();
-        }
         Ok(SaveOutcome::Saved(format!(
             "saved {name}: {} vars",
             parsed.vars.len()
         )))
     }
 
-    pub fn save_library(&mut self) -> Result<SaveOutcome> {
-        if !self.library.is_modified() {
-            return Ok(SaveOutcome::Unchanged);
+    /// Library items shown in the library tab (filtered by value or tag).
+    pub fn visible_items(&self) -> Vec<usize> {
+        let q = self.library_filter.to_lowercase();
+        (0..self.items.len())
+            .filter(|i| {
+                let item = &self.items[*i];
+                item.value.to_lowercase().contains(&q)
+                    || item.tags.iter().any(|t| t.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    pub fn selected_item(&self) -> Option<usize> {
+        selected(&self.visible_items(), &self.library_list)
+    }
+
+    /// Add a library value (`index` None) or replace the one at `index`,
+    /// from a `value  # tag, tag` line.
+    pub fn save_item(&mut self, index: Option<usize>, line: &str) -> Result<SaveOutcome> {
+        let parsed = listfiles::split_tags(line);
+        if parsed.value.is_empty() {
+            return Ok(invalid("a library value cannot be empty"));
         }
-        let (lines, diags) = listfiles::parse_library(self.library.lines());
-        if let Some(d) = diags.first() {
-            return Ok(SaveOutcome::Invalid {
-                line: d.line,
-                message: d.message.clone(),
-            });
+        let taken = self
+            .items
+            .iter()
+            .enumerate()
+            .any(|(i, item)| Some(i) != index && item.value == parsed.value);
+        if taken {
+            return Ok(invalid(&format!(
+                "{} is already in the library",
+                parsed.value
+            )));
         }
-        let mut items = listfiles::build_items(&lines, &self.items);
-        let kept: Vec<i64> = items.iter().filter_map(|i| i.id).collect();
-        for old in &self.items {
-            let Some(id) = old.id else { continue };
-            if !kept.contains(&id) {
-                db::delete_item(&self.conn, id)?;
-            }
+        let existing = index.and_then(|i| self.items.get(i)).cloned();
+        let mut item =
+            listfiles::build_items(std::slice::from_ref(&parsed), existing.as_slice()).remove(0);
+        if let Some(old) = existing {
+            item = CatalogItem {
+                value: parsed.value.clone(),
+                tags: parsed.tags.clone(),
+                ..old
+            };
         }
-        for item in &mut items {
-            db::save_item(&self.conn, item)?;
+        db::save_item(&self.conn, &mut item)?;
+        self.items = db::load_items(&self.conn)?;
+        self.library_filter.clear();
+        let row = self.items.iter().position(|i| i.value == parsed.value);
+        self.library_list.select(row);
+        Ok(SaveOutcome::Saved(format!("saved {}", parsed.value)))
+    }
+
+    pub fn delete_item(&mut self, index: usize) -> Result<Option<String>> {
+        let Some(item) = self.items.get(index).cloned() else {
+            return Ok(None);
+        };
+        if let Some(id) = item.id {
+            db::delete_item(&self.conn, id)?;
         }
         self.items = db::load_items(&self.conn)?;
-        self.load_library();
-        Ok(SaveOutcome::Saved(format!(
-            "saved library: {} values",
-            self.items.len()
-        )))
+        let len = self.visible_items().len();
+        clamp_selection(&mut self.library_list, len);
+        Ok(Some(item.value))
     }
 
     /// The first profile that stores a value for `name`.
@@ -420,46 +419,82 @@ impl AppState {
             .map(|p| p.name.as_str())
     }
 
-    pub fn save_defs(&mut self) -> Result<SaveOutcome> {
-        if !self.defs.is_modified() {
-            return Ok(SaveOutcome::Unchanged);
+    /// Your definitions shown in the defs tab (filtered by name).
+    pub fn visible_defs(&self) -> Vec<usize> {
+        let q = self.defs_filter.to_lowercase();
+        (0..self.custom_var_defs.len())
+            .filter(|i| self.custom_var_defs[*i].name.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    pub fn selected_def(&self) -> Option<usize> {
+        selected(&self.visible_defs(), &self.defs_list)
+    }
+
+    fn blocked_by_use(&self, name: &str) -> Option<SaveOutcome> {
+        let profile = self.profile_using(name)?;
+        Some(SaveOutcome::Blocked(format!(
+            "{name} is still used in profile {profile}; remove it there first"
+        )))
+    }
+
+    /// Add a definition (`index` None) or replace the one at `index`, from a
+    /// `NAME  list  ':'` or `NAME  value` line.
+    pub fn save_def(&mut self, index: Option<usize>, line: &str) -> Result<SaveOutcome> {
+        if line.trim().is_empty() {
+            return Ok(invalid("write NAME list ':' or NAME value"));
         }
-        let (defs, diags) = listfiles::parse_defs(self.defs.lines(), AppState::is_builtin);
+        let (parsed, diags) = listfiles::parse_defs(&[line.to_string()], AppState::is_builtin);
         if let Some(d) = diags.first() {
-            return Ok(SaveOutcome::Invalid {
-                line: d.line,
-                message: d.message.clone(),
-            });
+            return Ok(invalid(&d.message));
         }
-        let removed: Vec<String> = self
+        let Some(def) = parsed.into_iter().next() else {
+            return Ok(invalid("write NAME list ':' or NAME value"));
+        };
+        let old = index.and_then(|i| self.custom_var_defs.get(i)).cloned();
+        let taken = self
             .custom_var_defs
             .iter()
-            .filter(|old| !defs.iter().any(|d| d.name == old.name))
-            .map(|d| d.name.clone())
-            .collect();
-        if let Some((name, profile)) = removed
-            .iter()
-            .find_map(|n| self.profile_using(n).map(|p| (n.clone(), p.to_string())))
-        {
-            return Ok(SaveOutcome::Blocked(format!(
-                "{name} is still used in profile {profile}; remove it there first"
-            )));
+            .enumerate()
+            .any(|(i, d)| Some(i) != index && d.name == def.name);
+        if taken {
+            return Ok(invalid(&format!("{} is already defined", def.name)));
         }
-        for name in &removed {
-            db::delete_custom_var_def(&self.conn, name)?;
+        let renamed = old.filter(|o| o.name != def.name);
+        if let Some(old) = &renamed {
+            if let Some(blocked) = self.blocked_by_use(&old.name) {
+                return Ok(blocked);
+            }
+            db::delete_custom_var_def(&self.conn, &old.name)?;
         }
-        for def in &defs {
-            db::save_custom_var_def(&self.conn, def)?;
+        db::save_custom_var_def(&self.conn, &def)?;
+        self.after_defs_change()?;
+        self.defs_filter.clear();
+        let row = self.custom_var_defs.iter().position(|d| d.name == def.name);
+        self.defs_list.select(row);
+        Ok(SaveOutcome::Saved(format!("saved {}", def.name)))
+    }
+
+    pub fn delete_def(&mut self, index: usize) -> Result<SaveOutcome> {
+        let Some(def) = self.custom_var_defs.get(index).cloned() else {
+            return Ok(SaveOutcome::Unchanged);
+        };
+        if let Some(blocked) = self.blocked_by_use(&def.name) {
+            return Ok(blocked);
         }
+        db::delete_custom_var_def(&self.conn, &def.name)?;
+        self.after_defs_change()?;
+        let len = self.visible_defs().len();
+        clamp_selection(&mut self.defs_list, len);
+        Ok(SaveOutcome::Saved(format!("deleted {}", def.name)))
+    }
+
+    fn after_defs_change(&mut self) -> Result<()> {
         self.refresh_defs()?;
-        self.load_defs();
         if !self.env.is_modified() {
             self.load_env();
         }
-        Ok(SaveOutcome::Saved(format!(
-            "saved defs: {} yours",
-            defs.len()
-        )))
+        Ok(())
     }
 
     pub fn use_profile(&mut self, index: usize) {
@@ -479,9 +514,7 @@ impl AppState {
     }
 
     pub fn selected_profile(&self) -> Option<usize> {
-        let visible = self.visible_profiles();
-        let i = self.profile_list.selected().unwrap_or(0);
-        visible.get(i.min(visible.len().saturating_sub(1))).copied()
+        selected(&self.visible_profiles(), &self.profile_list)
     }
 
     /// Add a profile. Returns Ok(false) without touching the DB when the name
@@ -593,15 +626,12 @@ impl AppState {
         };
     }
 
-    /// Recompute name completion for the cursor in the env or defs buffer.
+    /// Recompute name completion for the cursor in the env buffer.
     pub fn update_completion(&mut self) {
         self.completion = None;
         let Some(buf) = self.buffer(self.tab) else {
             return;
         };
-        if self.tab == Tab::Library {
-            return;
-        }
         let word = buf.before_cursor();
         let after = &buf.current_line()[word.len()..];
         let at_name = !word.is_empty()
@@ -661,12 +691,7 @@ impl AppState {
         let Some(s) = c.items.get(c.selected) else {
             return;
         };
-        let text = match self.tab {
-            Tab::Defs => listfiles::format_defs(std::slice::from_ref(&s.def))
-                .pop()
-                .unwrap_or_else(|| s.name.clone()),
-            _ => format!("{} = ", s.name),
-        };
+        let text = format!("{} = ", s.name);
         let Some(buf) = self.buffer_mut(self.tab) else {
             return;
         };
@@ -773,6 +798,32 @@ impl AppState {
     }
 }
 
+fn first_row() -> ListState {
+    let mut list = ListState::default();
+    list.select(Some(0));
+    list
+}
+
+/// The index behind the selected row of a filtered list.
+fn selected(visible: &[usize], list: &ListState) -> Option<usize> {
+    let row = list.selected().unwrap_or(0);
+    visible
+        .get(row.min(visible.len().saturating_sub(1)))
+        .copied()
+}
+
+fn clamp_selection(list: &mut ListState, len: usize) {
+    let row = list.selected().unwrap_or(0).min(len.saturating_sub(1));
+    list.select(Some(row));
+}
+
+fn invalid(message: &str) -> SaveOutcome {
+    SaveOutcome::Invalid {
+        line: 0,
+        message: message.to_string(),
+    }
+}
+
 fn describe(def: &CustomVarDef, origin: &str) -> String {
     let kind = match def.kind {
         VarKind::Scalar => "value".to_string(),
@@ -845,43 +896,102 @@ pub mod tests {
     }
 
     #[test]
-    fn library_save_adds_and_deletes_items() -> Result<()> {
+    fn library_add_edit_delete() -> Result<()> {
         let mut app = test_app(&["work"]);
-        app.library.insert_str("/opt/llvm/bin  # llvm\n-g");
-        app.save_library()?;
+        app.save_item(None, "/opt/llvm/bin  # llvm")?;
+        app.save_item(None, "-g")?;
         assert_eq!(app.items.len(), 2);
-        app.library.goto(1);
-        app.library.delete_line();
-        app.save_library()?;
+        let id = app.items[0].id;
+        app.save_item(Some(0), "/opt/llvm-18/bin  # llvm, c")?;
         let items = db::load_items(&app.conn)?;
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].tags, vec!["llvm".to_string()]);
+        assert_eq!(items[0].id, id);
+        assert_eq!(items[0].value, "/opt/llvm-18/bin");
+        assert_eq!(items[0].tags, vec!["llvm".to_string(), "c".to_string()]);
+        assert_eq!(app.delete_item(1)?, Some("-g".to_string()));
+        assert_eq!(db::load_items(&app.conn)?.len(), 1);
         Ok(())
     }
 
     #[test]
-    fn defs_save_blocks_deleting_a_def_in_use() -> Result<()> {
+    fn library_rejects_empty_and_duplicate_values() -> Result<()> {
         let mut app = test_app(&["work"]);
-        app.defs.insert_str("ACME  list  ','");
-        app.save_defs()?;
+        app.save_item(None, "/a")?;
+        app.save_item(None, "/b")?;
+        assert!(matches!(
+            app.save_item(None, "  # tag")?,
+            SaveOutcome::Invalid { .. }
+        ));
+        assert!(matches!(
+            app.save_item(Some(1), "/a")?,
+            SaveOutcome::Invalid { .. }
+        ));
+        assert!(matches!(
+            app.save_item(Some(0), "/a  # x")?,
+            SaveOutcome::Saved(_)
+        ));
+        assert_eq!(db::load_items(&app.conn)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn library_filter_matches_values_and_tags() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.save_item(None, "/opt/llvm/bin  # clang")?;
+        app.save_item(None, "-g")?;
+        app.library_filter = "CLA".to_string();
+        assert_eq!(app.visible_items(), vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn defs_delete_is_blocked_while_in_use() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.save_def(None, "ACME  list  ','")?;
         app.env.insert_str("ACME = a,b");
         app.save_env()?;
-        app.defs.goto(0);
-        app.defs.delete_line();
-        let out = app.save_defs()?;
-        assert!(matches!(out, SaveOutcome::Blocked(m) if m.contains("work")));
+        assert!(matches!(app.delete_def(0)?, SaveOutcome::Blocked(m) if m.contains("work")));
+        assert!(matches!(
+            app.save_def(Some(0), "ACME2  list  ','")?,
+            SaveOutcome::Blocked(_)
+        ));
         assert_eq!(db::load_custom_var_defs(&app.conn)?.len(), 1);
         Ok(())
     }
 
     #[test]
-    fn defs_save_rejects_builtin_names() -> Result<()> {
+    fn defs_edit_changes_kind_and_renames_unused() -> Result<()> {
         let mut app = test_app(&["work"]);
-        app.defs.insert_str("PATH  list  ':'");
+        app.save_def(None, "ACME  list  ','")?;
+        app.save_def(Some(0), "ACME  value")?;
+        assert_eq!(app.resolve("ACME").map(|d| d.kind), Some(VarKind::Scalar));
+        app.save_def(Some(0), "TOKEN  value")?;
+        let names: Vec<String> = db::load_custom_var_defs(&app.conn)?
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, vec!["TOKEN".to_string()]);
+        assert!(matches!(app.delete_def(0)?, SaveOutcome::Saved(_)));
+        assert!(app.custom_var_defs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn defs_reject_builtin_duplicate_and_blank() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.save_def(None, "A  value")?;
         assert!(matches!(
-            app.save_defs()?,
-            SaveOutcome::Invalid { line: 0, .. }
+            app.save_def(None, "PATH  list  ':'")?,
+            SaveOutcome::Invalid { .. }
         ));
+        assert!(matches!(
+            app.save_def(None, "A  list")?,
+            SaveOutcome::Invalid { .. }
+        ));
+        assert!(matches!(
+            app.save_def(None, "   ")?,
+            SaveOutcome::Invalid { .. }
+        ));
+        assert_eq!(app.custom_var_defs.len(), 1);
         Ok(())
     }
 

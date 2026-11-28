@@ -156,8 +156,13 @@ fn draw_prompt<B: Backend>(
         PromptAction::Add => " new profile ".to_string(),
         PromptAction::Rename(i) => format!(" rename {} ", app.profiles[*i].name),
         PromptAction::Duplicate(i) => format!(" copy {} as ", app.profiles[*i].name),
+        PromptAction::AddItem => " new value: value  # tag, tag ".to_string(),
+        PromptAction::EditItem(_) => " edit value: value  # tag, tag ".to_string(),
+        PromptAction::AddDef => " new def: NAME list ':' or NAME value ".to_string(),
+        PromptAction::EditDef(_) => " edit def: NAME list ':' or NAME value ".to_string(),
     };
-    let area = centered(50, 3, size);
+    let width = (input.chars().count() as u16 + 4).max(64);
+    let area = centered(width.min(size.width), 3, size);
     f.render_widget(Clear, area);
     let outer = frame(app, title);
     let inner = outer.inner(area);
@@ -248,7 +253,8 @@ fn draw_picker<B: Backend>(
 fn draw_filter<B: Backend>(f: &mut Frame<B>, area: Rect, app: &AppState, target: &FilterTarget) {
     let text = match target {
         FilterTarget::Profiles => &app.profiles_filter,
-        FilterTarget::Known => &app.known_filter,
+        FilterTarget::Library => &app.library_filter,
+        FilterTarget::Defs => &app.defs_filter,
     };
     let line = Spans::from(vec![
         Span::styled(" /", app.theme.token(highlight::TokenKind::Name)),

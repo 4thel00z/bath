@@ -6,6 +6,7 @@ use crate::tui::state::{
 use crate::tui::view::Tab;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::ListState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -68,6 +69,8 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> Result<Action> {
     }
     match app.tab {
         Tab::Profiles => handle_profiles(app, key),
+        Tab::Library => handle_library(app, key),
+        Tab::Defs => handle_defs(app, key),
         Tab::Export => Ok(handle_export(app, key)),
         _ => Ok(handle_help(app, key)),
     }
@@ -79,10 +82,10 @@ pub fn handle_paste(app: &mut AppState, text: &str) {
         Some(Overlay::Palette { input, .. })
         | Some(Overlay::Prompt { input, .. })
         | Some(Overlay::Picker { input, .. }) => input.push_str(first),
-        Some(Overlay::Filter { target }) => match target {
-            FilterTarget::Profiles => app.profiles_filter.push_str(first),
-            FilterTarget::Known => app.known_filter.push_str(first),
-        },
+        Some(Overlay::Filter { target }) => {
+            let target = target.clone();
+            filter_text(app, &target).push_str(first);
+        }
         Some(Overlay::Confirm { .. }) => {}
         None => {
             let tab = app.tab;
@@ -118,13 +121,15 @@ pub fn request_quit(app: &mut AppState) -> Action {
 }
 
 pub fn save_tab(app: &mut AppState, tab: Tab) -> Result<()> {
-    app.status = match app.save(tab)? {
+    if tab != Tab::Env {
+        app.status = "changes here are saved right away".to_string();
+        return Ok(());
+    }
+    app.status = match app.save_env()? {
         SaveOutcome::Saved(message) | SaveOutcome::Blocked(message) => message,
         SaveOutcome::Unchanged => "nothing to save".to_string(),
         SaveOutcome::Invalid { line, message } => {
-            if let Some(buf) = app.buffer_mut(tab) {
-                buf.goto(line);
-            }
+            app.env.goto(line);
             format!("not saved, line {}: {message}", line + 1)
         }
     };
@@ -208,12 +213,6 @@ fn handle_buffer(app: &mut AppState, key: KeyEvent, armed: bool) {
         app.overlay = Some(Overlay::Picker {
             input: String::new(),
             selected: 0,
-        });
-        return;
-    }
-    if ctrl_char(&key, 'f') && tab == Tab::Defs {
-        app.overlay = Some(Overlay::Filter {
-            target: FilterTarget::Known,
         });
         return;
     }
@@ -311,7 +310,7 @@ fn escape(app: &mut AppState, tab: Tab, armed: bool) {
         return;
     }
     if armed {
-        app.revert(tab);
+        app.load_env();
         app.status = "discarded unsaved changes".to_string();
         return;
     }
@@ -319,19 +318,134 @@ fn escape(app: &mut AppState, tab: Tab, armed: bool) {
     app.status = "press Esc again to discard unsaved changes".to_string();
 }
 
+/// Move the selection of a list for j/k, arrows, g/G, Home/End and paging.
+fn navigate(list: &mut ListState, len: usize, key: &KeyEvent) -> bool {
+    let selected = list.selected().unwrap_or(0);
+    let last = len.saturating_sub(1);
+    let row = match key.code {
+        KeyCode::Char('j') | KeyCode::Down => (selected + 1).min(last),
+        KeyCode::Char('k') | KeyCode::Up => selected.saturating_sub(1),
+        KeyCode::PageDown => (selected + PAGE).min(last),
+        KeyCode::PageUp => selected.saturating_sub(PAGE),
+        KeyCode::Char('g') | KeyCode::Home => 0,
+        KeyCode::Char('G') | KeyCode::End => last,
+        _ => return false,
+    };
+    list.select(Some(row));
+    true
+}
+
+fn open_filter(app: &mut AppState, target: FilterTarget) {
+    app.overlay = Some(Overlay::Filter { target });
+}
+
+fn prompt(app: &mut AppState, action: PromptAction, input: String) {
+    app.overlay = Some(Overlay::Prompt { action, input });
+}
+
+pub fn open_item_prompt(app: &mut AppState, edit: bool) {
+    app.tab = Tab::Library;
+    let Some(index) = app.selected_item().filter(|_| edit) else {
+        prompt(app, PromptAction::AddItem, String::new());
+        return;
+    };
+    let line = crate::listfiles::format_library(std::slice::from_ref(&app.items[index])).concat();
+    prompt(app, PromptAction::EditItem(index), line);
+}
+
+pub fn open_def_prompt(app: &mut AppState, edit: bool) {
+    app.tab = Tab::Defs;
+    let Some(index) = app.selected_def().filter(|_| edit) else {
+        prompt(app, PromptAction::AddDef, String::new());
+        return;
+    };
+    let line =
+        crate::listfiles::format_defs(std::slice::from_ref(&app.custom_var_defs[index])).concat();
+    prompt(app, PromptAction::EditDef(index), line);
+}
+
+pub fn confirm_delete_item(app: &mut AppState) {
+    let Some(index) = app.selected_item() else {
+        app.status = "the library is empty".to_string();
+        return;
+    };
+    let value = app.items[index].value.clone();
+    let message = delete_item_message(&value, &app.value_users(&value));
+    commands::confirm(app, message, ConfirmAction::DeleteItem(index));
+}
+
+fn delete_item_message(value: &str, users: &[String]) -> String {
+    if users.is_empty() {
+        return format!("delete {value}?");
+    }
+    format!("delete {value}? used in {}", users.join(", "))
+}
+
+pub fn confirm_delete_def(app: &mut AppState) {
+    let Some(index) = app.selected_def() else {
+        app.status = "no definitions of yours yet".to_string();
+        return;
+    };
+    let message = format!("delete definition {}?", app.custom_var_defs[index].name);
+    commands::confirm(app, message, ConfirmAction::DeleteDef(index));
+}
+
+fn handle_library(app: &mut AppState, key: KeyEvent) -> Result<Action> {
+    let len = app.visible_items().len();
+    if navigate(&mut app.library_list, len, &key) {
+        return Ok(Action::None);
+    }
+    match key.code {
+        KeyCode::Char('a' | 'A' | 'n') => open_item_prompt(app, false),
+        KeyCode::Enter | KeyCode::Char('e' | 'E') | KeyCode::F(2) => open_item_prompt(app, true),
+        KeyCode::Char('d' | 'D') | KeyCode::Delete => confirm_delete_item(app),
+        KeyCode::Char('y' | 'Y') => {
+            let Some(index) = app.selected_item() else {
+                return Ok(Action::None);
+            };
+            let value = app.items[index].value.clone();
+            app.status = format!("copied {value}");
+            return Ok(Action::Copy(value));
+        }
+        KeyCode::Char('/') => open_filter(app, FilterTarget::Library),
+        KeyCode::Esc => {
+            app.library_filter.clear();
+            app.library_list.select(Some(0));
+        }
+        KeyCode::Char(':') => commands::open_palette(app),
+        KeyCode::Char('q') => return Ok(request_quit(app)),
+        _ => {}
+    }
+    Ok(Action::None)
+}
+
+fn handle_defs(app: &mut AppState, key: KeyEvent) -> Result<Action> {
+    let len = app.visible_defs().len();
+    if navigate(&mut app.defs_list, len, &key) {
+        return Ok(Action::None);
+    }
+    match key.code {
+        KeyCode::Char('a' | 'A' | 'n') => open_def_prompt(app, false),
+        KeyCode::Enter | KeyCode::Char('e' | 'E') | KeyCode::F(2) => open_def_prompt(app, true),
+        KeyCode::Char('d' | 'D') | KeyCode::Delete => confirm_delete_def(app),
+        KeyCode::Char('/') => open_filter(app, FilterTarget::Defs),
+        KeyCode::Esc => {
+            app.defs_filter.clear();
+            app.defs_list.select(Some(0));
+        }
+        KeyCode::Char(':') => commands::open_palette(app),
+        KeyCode::Char('q') => return Ok(request_quit(app)),
+        _ => {}
+    }
+    Ok(Action::None)
+}
+
 fn handle_profiles(app: &mut AppState, key: KeyEvent) -> Result<Action> {
     let len = app.visible_profiles().len();
-    let selected = app.profile_list.selected().unwrap_or(0);
-    let last = len.saturating_sub(1);
+    if navigate(&mut app.profile_list, len, &key) {
+        return Ok(Action::None);
+    }
     match key.code {
-        KeyCode::Char('j') | KeyCode::Down => {
-            app.profile_list.select(Some((selected + 1).min(last)))
-        }
-        KeyCode::Char('k') | KeyCode::Up => {
-            app.profile_list.select(Some(selected.saturating_sub(1)))
-        }
-        KeyCode::Char('g') | KeyCode::Home => app.profile_list.select(Some(0)),
-        KeyCode::Char('G') | KeyCode::End => app.profile_list.select(Some(last)),
         KeyCode::Enter => {
             if let Some(index) = app.selected_profile() {
                 use_profile_checked(app, index);
@@ -346,11 +460,7 @@ fn handle_profiles(app: &mut AppState, key: KeyEvent) -> Result<Action> {
         KeyCode::Char('e' | 'E' | 'r') | KeyCode::F(2) => open_profile_prompt(app, false),
         KeyCode::Char('y' | 'Y') => open_profile_prompt(app, true),
         KeyCode::Char('d' | 'D') | KeyCode::Delete => confirm_delete_profile(app),
-        KeyCode::Char('/') => {
-            app.overlay = Some(Overlay::Filter {
-                target: FilterTarget::Profiles,
-            });
-        }
+        KeyCode::Char('/') => open_filter(app, FilterTarget::Profiles),
         KeyCode::Esc => {
             app.profiles_filter.clear();
             app.profile_list.select(Some(0));
@@ -493,10 +603,12 @@ fn prompt_key(
     mut input: String,
 ) -> Result<()> {
     match key.code {
-        KeyCode::Esc => return Ok(()),
+        KeyCode::Esc => {
+            app.status.clear();
+            return Ok(());
+        }
         KeyCode::Enter => {
-            let name = input.trim().to_string();
-            let done = submit_prompt(app, &action, &name)?;
+            let done = submit(app, &action, &input)?;
             if done {
                 return Ok(());
             }
@@ -509,7 +621,25 @@ fn prompt_key(
     Ok(())
 }
 
-fn submit_prompt(app: &mut AppState, action: &PromptAction, name: &str) -> Result<bool> {
+/// Run a prompt's action. Returns whether the prompt can close.
+fn submit(app: &mut AppState, action: &PromptAction, input: &str) -> Result<bool> {
+    let outcome = match action {
+        PromptAction::AddItem => app.save_item(None, input)?,
+        PromptAction::EditItem(index) => app.save_item(Some(*index), input)?,
+        PromptAction::AddDef => app.save_def(None, input)?,
+        PromptAction::EditDef(index) => app.save_def(Some(*index), input)?,
+        _ => return submit_profile_prompt(app, action, input.trim()),
+    };
+    let (done, message) = match outcome {
+        SaveOutcome::Saved(message) => (true, message),
+        SaveOutcome::Unchanged => (true, String::new()),
+        SaveOutcome::Invalid { message, .. } | SaveOutcome::Blocked(message) => (false, message),
+    };
+    app.status = message;
+    Ok(done)
+}
+
+fn submit_profile_prompt(app: &mut AppState, action: &PromptAction, name: &str) -> Result<bool> {
     let ok = match action {
         PromptAction::Add => app.add_profile(EnvProfile::new(name))?,
         PromptAction::Duplicate(index) => app.duplicate_profile(*index, name)?,
@@ -518,6 +648,7 @@ fn submit_prompt(app: &mut AppState, action: &PromptAction, name: &str) -> Resul
             RenameOutcome::Unchanged => return Ok(true),
             RenameOutcome::Rejected => false,
         },
+        _ => return Ok(true),
     };
     if !ok {
         app.status = format!("'{name}' is blank or already taken");
@@ -529,7 +660,7 @@ fn submit_prompt(app: &mut AppState, action: &PromptAction, name: &str) -> Resul
         PromptAction::Duplicate(index) => {
             format!("copied {} to {name}", app.profiles[*index].name)
         }
-        PromptAction::Rename(_) => format!("renamed to {name}"),
+        _ => format!("renamed to {name}"),
     };
     Ok(true)
 }
@@ -559,6 +690,17 @@ fn confirm_key(
             let last = app.visible_profiles().len().saturating_sub(1);
             let selected = app.profile_list.selected().unwrap_or(0).min(last);
             app.profile_list.select(Some(selected));
+        }
+        ConfirmAction::DeleteItem(index) => {
+            if let Some(value) = app.delete_item(index)? {
+                app.status = format!("deleted {value}");
+            }
+        }
+        ConfirmAction::DeleteDef(index) => {
+            app.status = match app.delete_def(index)? {
+                SaveOutcome::Saved(message) | SaveOutcome::Blocked(message) => message,
+                _ => String::new(),
+            };
         }
     }
     Ok(Action::None)
@@ -590,23 +732,32 @@ fn picker_key(app: &mut AppState, key: KeyEvent, mut input: String, mut selected
     app.overlay = Some(Overlay::Picker { input, selected });
 }
 
-fn filter_key(app: &mut AppState, key: KeyEvent, target: FilterTarget) {
-    let filter = match target {
+pub fn filter_text<'a>(app: &'a mut AppState, target: &FilterTarget) -> &'a mut String {
+    match target {
         FilterTarget::Profiles => &mut app.profiles_filter,
-        FilterTarget::Known => &mut app.known_filter,
-    };
-    match key.code {
-        KeyCode::Enter => return,
-        KeyCode::Esc => {
-            filter.clear();
-            app.profile_list.select(Some(0));
-            return;
-        }
-        _ => {
-            edit_text(filter, &key);
-        }
+        FilterTarget::Library => &mut app.library_filter,
+        FilterTarget::Defs => &mut app.defs_filter,
     }
-    app.profile_list.select(Some(0));
+}
+
+fn filter_list<'a>(app: &'a mut AppState, target: &FilterTarget) -> &'a mut ListState {
+    match target {
+        FilterTarget::Profiles => &mut app.profile_list,
+        FilterTarget::Library => &mut app.library_list,
+        FilterTarget::Defs => &mut app.defs_list,
+    }
+}
+
+fn filter_key(app: &mut AppState, key: KeyEvent, target: FilterTarget) {
+    filter_list(app, &target).select(Some(0));
+    if key.code == KeyCode::Enter {
+        return;
+    }
+    if key.code == KeyCode::Esc {
+        filter_text(app, &target).clear();
+        return;
+    }
+    edit_text(filter_text(app, &target), &key);
     app.overlay = Some(Overlay::Filter { target });
 }
 
@@ -730,14 +881,76 @@ mod tests {
     }
 
     #[test]
-    fn palette_alias_runs_command() {
+    fn palette_alias_opens_the_library_prompt() {
         let mut app = test_app(&["work"]);
         app.tab = Tab::Help;
         chord(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
         type_keys(&mut app, "ai");
         press(&mut app, KeyCode::Enter);
-        assert!(app.overlay.is_none());
         assert_eq!(app.tab, Tab::Library);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Prompt {
+                action: PromptAction::AddItem,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn library_keys_add_edit_and_delete() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.tab = Tab::Library;
+        press(&mut app, KeyCode::Char('a'));
+        type_keys(&mut app, "/opt/llvm/bin  # llvm");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.overlay.is_none());
+        assert_eq!(db::load_items(&app.conn)?[0].tags, vec!["llvm".to_string()]);
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Prompt { input, .. }) if input.starts_with("/opt/llvm/bin") && input.ends_with("# llvm")
+        ));
+        chord(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_keys(&mut app, "/opt/llvm-18/bin");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(db::load_items(&app.conn)?[0].value, "/opt/llvm-18/bin");
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(db::load_items(&app.conn)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_def_keeps_the_prompt_open() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.tab = Tab::Defs;
+        press(&mut app, KeyCode::Char('a'));
+        type_keys(&mut app, "PATH list");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.overlay, Some(Overlay::Prompt { .. })));
+        assert!(app.status.contains("built in"));
+        chord(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_keys(&mut app, "ACME list ','");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.overlay.is_none());
+        assert_eq!(db::load_custom_var_defs(&app.conn)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn library_filter_narrows_the_list() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.save_item(None, "/a  # x")?;
+        app.save_item(None, "/b  # y")?;
+        app.tab = Tab::Library;
+        press(&mut app, KeyCode::Char('/'));
+        type_keys(&mut app, "y");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_item(), Some(1));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.visible_items().len(), 2);
+        Ok(())
     }
 
     #[test]

@@ -3,7 +3,6 @@ mod overlay;
 use crate::config::{CustomVarDef, VarKind};
 use crate::envfile::{self, LineKind, Severity};
 use crate::export::OperationMode;
-use crate::listfiles;
 use crate::tui::commands::COMMANDS;
 use crate::tui::highlight::{self, TokenKind};
 use crate::tui::state::{AppState, Overlay};
@@ -308,114 +307,149 @@ fn draw_profiles<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
     f.render_widget(preview, right);
 }
 
-fn draw_library<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
-    let (left, right) = split_right(area, 36);
-    let (_, diags) = listfiles::parse_library(app.library.lines());
-    let lines: Vec<Spans> = app
-        .library
-        .lines()
-        .iter()
-        .map(|line| {
-            let cut = listfiles::tag_start(line).unwrap_or(line.len());
-            Spans::from(vec![
-                tokens(app, TokenKind::Value, &line[..cut]),
-                Span::styled(
-                    line[cut..].to_string(),
-                    app.theme.token(TokenKind::Reference),
-                ),
-            ])
-        })
-        .collect();
-    let markers = (0..app.library.lines().len())
-        .map(|i| diags.iter().find(|d| d.line == i).map(|d| d.severity))
-        .collect();
-    draw_buffer(f, left, app, " library ".to_string(), lines, markers);
-    let value = listfiles::split_tags(app.library.current_line()).value;
-    let users = app.value_users(&value);
-    let body: Vec<Spans> = match (value.is_empty(), users.is_empty()) {
-        (true, _) => vec![],
-        (false, true) => vec![Spans::from(Span::styled(
+fn kind_label(def: &CustomVarDef) -> String {
+    match def.kind {
+        VarKind::Scalar => "value".to_string(),
+        VarKind::List => format!("list {}", envfile::quote(&def.separator)),
+    }
+}
+
+fn used_in_lines(app: &AppState, users: Vec<String>) -> Vec<Spans<'static>> {
+    if users.is_empty() {
+        return vec![Spans::from(Span::styled(
             "not used in any profile",
             app.theme.dim_text(),
-        ))],
-        (false, false) => users
-            .into_iter()
-            .map(|u| Spans::from(Span::styled(u, app.theme.text())))
-            .collect(),
+        ))];
+    }
+    users
+        .into_iter()
+        .map(|u| Spans::from(Span::styled(u, app.theme.text())))
+        .collect()
+}
+
+fn empty_text(filter: &str, what: &str) -> String {
+    if filter.is_empty() {
+        return format!(" no {what} yet; a adds one");
+    }
+    format!(" nothing matches /{filter}")
+}
+
+fn empty_hint<'a>(app: &AppState, filter: &str, what: &str) -> List<'a> {
+    let text = empty_text(filter, what);
+    List::new(vec![ListItem::new(Span::styled(
+        text,
+        app.theme.dim_text(),
+    ))])
+}
+
+fn draw_library<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
+    let (left, right) = split_right(area, 36);
+    let visible = app.visible_items();
+    let title = filtered_title("library", &app.library_filter);
+    if visible.is_empty() {
+        let hint = empty_hint(app, &app.library_filter, "values").block(block(app, title));
+        f.render_widget(hint, left);
+        f.render_widget(block(app, " used in ".to_string()), right);
+        return;
+    }
+    let width = visible
+        .iter()
+        .map(|i| app.items[*i].value.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(20, 60)
+        + 2;
+    let items: Vec<ListItem> = visible
+        .iter()
+        .map(|i| {
+            let item = &app.items[*i];
+            ListItem::new(Spans::from(vec![
+                tokens(app, TokenKind::Value, &format!(" {:<width$}", item.value)),
+                Span::styled(item.tags.join(", "), app.theme.token(TokenKind::Reference)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(block(app, title))
+        .highlight_style(app.theme.list_highlight());
+    f.render_stateful_widget(list, left, &mut app.library_list);
+    let Some(index) = app.selected_item() else {
+        return;
     };
+    let users = app.value_users(&app.items[index].value);
     f.render_widget(
-        Paragraph::new(body).block(block(app, " used in ".to_string())),
+        Paragraph::new(used_in_lines(app, users)).block(block(app, " used in ".to_string())),
         right,
     );
 }
 
-fn defs_line(app: &AppState, line: &str) -> Spans<'static> {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let mut spans = Vec::new();
-    let mut rest = line;
-    for (i, word) in words.iter().enumerate() {
-        let Some(at) = rest.find(word) else {
-            break;
-        };
-        spans.push(tokens(app, TokenKind::Plain, &rest[..at]));
-        let kind = match i {
-            0 => TokenKind::Name,
-            1 => TokenKind::Keyword,
-            _ => TokenKind::Separator,
-        };
-        spans.push(tokens(app, kind, word));
-        rest = &rest[at + word.len()..];
-    }
-    spans.push(tokens(app, TokenKind::Plain, rest));
-    Spans::from(spans)
+fn usage_label(app: &AppState, name: &str) -> String {
+    let Some(profile) = app.profile_using(name) else {
+        return String::new();
+    };
+    format!("used in {profile}")
 }
 
-fn known_query(app: &AppState) -> String {
-    if !app.known_filter.is_empty() {
-        return app.known_filter.clone();
+fn draw_defs_list<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
+    let visible = app.visible_defs();
+    let title = filtered_title("your defs", &app.defs_filter);
+    if visible.is_empty() {
+        let hint =
+            empty_hint(app, &app.defs_filter, "definitions of yours").block(block(app, title));
+        f.render_widget(hint, area);
+        return;
     }
-    app.defs
-        .current_line()
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string()
+    let items: Vec<ListItem> = visible
+        .iter()
+        .map(|i| {
+            let d = &app.custom_var_defs[*i];
+            ListItem::new(Spans::from(vec![
+                tokens(app, TokenKind::Name, &format!(" {:<24}", d.name)),
+                tokens(app, TokenKind::Keyword, &format!("{:<12}", kind_label(d))),
+                Span::styled(usage_label(app, &d.name), app.theme.dim_text()),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(block(app, title))
+        .highlight_style(app.theme.list_highlight());
+    f.render_stateful_widget(list, area, &mut app.defs_list);
 }
 
 fn draw_defs<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
     let (left, right) = split_right(area, 44);
-    let (_, diags) = listfiles::parse_defs(app.defs.lines(), AppState::is_builtin);
-    let lines: Vec<Spans> = app.defs.lines().iter().map(|l| defs_line(app, l)).collect();
-    let markers = (0..app.defs.lines().len())
-        .map(|i| diags.iter().find(|d| d.line == i).map(|d| d.severity))
-        .collect();
-    draw_buffer(f, left, app, " defs ".to_string(), lines, markers);
-    let query = known_query(app);
-    let q = query.to_lowercase();
-    let matches = |v: &&crate::catalog::KnownVar| {
-        v.name.to_lowercase().contains(&q) || v.group.to_lowercase().contains(&q)
-    };
-    let any = app.catalog.vars.iter().any(|v| matches(&v));
-    let items: Vec<Spans> = app
+    draw_defs_list(f, left, app);
+    let q = app.defs_filter.to_lowercase();
+    let matching: Vec<&crate::catalog::KnownVar> = app
         .catalog
         .vars
         .iter()
-        .filter(|v| !any || matches(v))
+        .filter(|v| v.name.to_lowercase().contains(&q) || v.group.to_lowercase().contains(&q))
+        .collect();
+    let width = matching.iter().map(|v| v.name.len()).max().unwrap_or(0) + 1;
+    let known: Vec<Spans> = matching
+        .into_iter()
         .map(|v| {
-            let kind = match v.kind {
-                VarKind::Scalar => "value".to_string(),
-                VarKind::List => format!("list {}", envfile::quote(&v.separator)),
+            let def = CustomVarDef {
+                name: v.name.clone(),
+                kind: v.kind.clone(),
+                separator: v.separator.clone(),
             };
             let defined = flag(app.custom_var_defs.iter().any(|d| d.name == v.name), "✓");
             Spans::from(vec![
                 Span::styled(defined, app.theme.token(TokenKind::Name)),
-                Span::styled(format!(" {:<22}", v.name), app.theme.text()),
-                Span::styled(format!("{kind:<9} {}", v.group), app.theme.dim_text()),
+                Span::styled(format!(" {:<width$}", v.name), app.theme.text()),
+                Span::styled(
+                    format!("{:<9} {}", kind_label(&def), v.group),
+                    app.theme.dim_text(),
+                ),
             ])
         })
         .collect();
-    let title = filtered_title("known (Ctrl+F filter)", &app.known_filter);
-    f.render_widget(Paragraph::new(items).block(block(app, title)), right);
+    f.render_widget(
+        Paragraph::new(known).block(block(app, " known ".to_string())),
+        right,
+    );
 }
 
 fn mode_name(mode: OperationMode) -> &'static str {
@@ -509,16 +543,15 @@ fn help_lines(app: &AppState) -> Vec<Spans<'static>> {
         ),
         row("Alt+1 … Alt+6", "jump to a tab"),
         row("Ctrl+P", "commands"),
-        row("Ctrl+S", "save the current tab"),
+        row("Ctrl+S", "save the env tab"),
         row("Ctrl+Q / Ctrl+C", "quit (asks when something is unsaved)"),
         Spans::from(""),
-        heading("Editing env, library and defs"),
+        heading("Editing env"),
         row("Esc Esc", "discard unsaved changes"),
         row("Ctrl+Z", "undo"),
         row("Ctrl+K / Ctrl+D", "delete / duplicate line"),
         row("Alt+↑ / Alt+↓", "move line"),
-        row("Ctrl+L", "insert a library value (env)"),
-        row("Ctrl+F", "filter known vars (defs)"),
+        row("Ctrl+L", "insert a library value"),
         Spans::from(""),
         heading("The env file"),
         row("NAME = value", "one var per line"),
@@ -532,6 +565,13 @@ fn help_lines(app: &AppState) -> Vec<Spans<'static>> {
         row("Enter", "use the profile"),
         row("a / e / y / d", "add / rename / duplicate / delete"),
         row("/", "filter"),
+        Spans::from(""),
+        heading("Library and defs (saved right away)"),
+        row("a / e or Enter / d", "add / edit / delete"),
+        row("y", "copy the value (library)"),
+        row("/", "filter"),
+        row("value  # tag, tag", "a library line"),
+        row("NAME list ':' | NAME value", "a definition line"),
         Spans::from(""),
         heading("Export"),
         row("m / y", "cycle mode / copy to clipboard"),
@@ -559,8 +599,8 @@ fn hints(tab: Tab) -> &'static str {
     match tab {
         Tab::Env => "Ctrl+S save · Esc Esc discard · Ctrl+L library · Ctrl+P commands",
         Tab::Profiles => "Enter use · a add · e rename · y duplicate · d delete · / filter",
-        Tab::Library => "Ctrl+S save · value  # tag, tag · Ctrl+P commands",
-        Tab::Defs => "Ctrl+S save · NAME list ':' | NAME value · Ctrl+F filter",
+        Tab::Library => "a add · e edit · d delete · y copy · / filter",
+        Tab::Defs => "a add · e edit · d delete · / filter",
         Tab::Export => "m mode · y copy · j/k scroll",
         Tab::Help => "j/k scroll · Ctrl+P commands",
     }
@@ -590,16 +630,6 @@ fn line_message(app: &AppState) -> Option<(String, Option<Severity>)> {
             }
             let name = app.env_var_at_cursor()?;
             Some((describe_var(app, &name), None))
-        }
-        Tab::Library => {
-            let (_, diags) = listfiles::parse_library(app.library.lines());
-            let d = diags.into_iter().find(|d| d.line == app.library.row)?;
-            Some((d.message, Some(d.severity)))
-        }
-        Tab::Defs => {
-            let (_, diags) = listfiles::parse_defs(app.defs.lines(), AppState::is_builtin);
-            let d = diags.into_iter().find(|d| d.line == app.defs.row)?;
-            Some((d.message, Some(d.severity)))
         }
         _ => None,
     }
