@@ -47,8 +47,8 @@ bath
   - **`Tab`** / **`Shift+Tab`**: next / previous tab (`Tab` accepts an open completion first)
   - **`Alt+1`…`Alt+6`**: jump to a tab
   - **`Ctrl+P`**: commands (also `:` outside the env tab)
-  - **`Ctrl+S`**: save the env tab (profiles, library and defs save each change right away)
-  - **`Ctrl+Q`** / **`Ctrl+C`**: quit; asks first when the env tab has unsaved changes (marked `●`)
+  - **`Ctrl+S`**: save the env tab or apply the def draft (profiles and library save each change right away)
+  - **`Ctrl+Q`** / **`Ctrl+C`**: quit; asks first when the env tab or a def draft has unsaved changes (marked `●`)
 
 - **The env tab** edits the active profile as text:
 
@@ -61,14 +61,18 @@ ACME [list ','] = a,b
 
   - One var per line; indented lines add parts to a list var. Values are split on the var's separator, so pasting `/a:/b` works too.
   - Typing a name suggests builtin, your own and catalog vars; **`Tab`** inserts `NAME = `. Catalog vars keep their kind and separator.
-  - `[list ',']` or `[value]` after a new name sets its kind; it is saved as a def and removed from the text.
+  - `[list ',']` or `[single]` after a new name sets its kind; it is saved as a def and removed from the text.
   - **`Enter`** continues a list at the value column; **`Enter`** on an empty indented line ends the list.
   - **`Esc Esc`** discards unsaved changes, **`Ctrl+Z`** undoes, **`Ctrl+K`** / **`Ctrl+D`** delete / duplicate a line, **`Alt+↑`/`Alt+↓`** move it, **`Ctrl+L`** inserts a library value.
   - Saving with errors does not write anything and jumps to the first bad line.
 
 - **Profiles tab**: **`Enter`** use, **`a`** add, **`e`** rename, **`y`** duplicate (name prefilled as `<name>-copy`), **`d`** delete, **`/`** filter. Blank and taken names are rejected, and the last profile is kept.
 - **Library tab**: a list of values you reuse, with optional tags. **`a`** add, **`e`**/**`Enter`** edit, **`d`** delete, **`y`** copy, **`/`** filter by value or tag. Add and edit take one line: `/opt/llvm/bin  # llvm, clang`. The side pane lists the profiles that use the selected value.
-- **Defs tab**: a list of your variable definitions. **`a`** add, **`e`**/**`Enter`** edit, **`d`** delete, **`/`** filter. Add and edit take one line: `NAME  list  ','` or `NAME  value`. Deleting or renaming a def that a profile still uses is refused. The side pane lists the catalog, filtered by the same `/` query.
+- **Defs tab**: a list of your variable definitions, each holding a list (with a separator) or a single value. **`d`** deletes, **`/`** filters.
+  - **`a`** opens a draft for a new def, **`e`**/**`Enter`** a draft of the selected one, in the side pane (marked `●` once changed). **`↑`/`↓`** pick a field, **`←`/`→`** switch list/single or step through `:` `,` space `;`; typing edits the name or the separator. For a new name, **`Tab`** takes the first known name with its kind and separator.
+  - The pane shows how each profile's export changes. **`Ctrl+S`** applies the draft and rewrites the parts the profiles store, so a new separator or kind takes effect right away; **`Esc Esc`** discards it.
+  - **`h`** shows the history of def changes. **`u`** previews undoing the selected change in the same way; **`Enter`** applies it. A profile edited since the change is left alone and named in the status line.
+  - Deleting or renaming a def that a profile still uses is refused.
 - **Export tab**: the shell output for the active profile; **`m`** cycles prepend/append/replace, **`y`** copies it to the clipboard (OSC 52), and unsaved env changes appear as a diff.
 
 - **Commands** (`Ctrl+P`; aliases separated by `/`)

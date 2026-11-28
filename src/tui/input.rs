@@ -1,5 +1,6 @@
 use crate::config::EnvProfile;
 use crate::tui::commands;
+use crate::tui::draft::{DefField, DefsFocus};
 use crate::tui::state::{
     AppState, ConfirmAction, FilterTarget, Overlay, PromptAction, RenameOutcome, SaveOutcome,
 };
@@ -60,6 +61,9 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> Result<Action> {
             app.accept_completion();
             return Ok(Action::None);
         }
+        if app.tab == Tab::Defs && app.accept_draft_suggestion() {
+            return Ok(Action::None);
+        }
         switch_tab(app, app.tab.next());
         return Ok(Action::None);
     }
@@ -70,7 +74,7 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> Result<Action> {
     match app.tab {
         Tab::Profiles => handle_profiles(app, key),
         Tab::Library => handle_library(app, key),
-        Tab::Defs => handle_defs(app, key),
+        Tab::Defs => handle_defs(app, key, armed),
         Tab::Export => Ok(handle_export(app, key)),
         _ => Ok(handle_help(app, key)),
     }
@@ -121,6 +125,10 @@ pub fn request_quit(app: &mut AppState) -> Action {
 }
 
 pub fn save_tab(app: &mut AppState, tab: Tab) -> Result<()> {
+    if tab == Tab::Defs && app.draft.is_some() {
+        app.status = outcome_message(app.apply_draft()?);
+        return Ok(());
+    }
     if tab != Tab::Env {
         app.status = "changes here are saved right away".to_string();
         return Ok(());
@@ -353,17 +361,6 @@ pub fn open_item_prompt(app: &mut AppState, edit: bool) {
     prompt(app, PromptAction::EditItem(index), line);
 }
 
-pub fn open_def_prompt(app: &mut AppState, edit: bool) {
-    app.tab = Tab::Defs;
-    let Some(index) = app.selected_def().filter(|_| edit) else {
-        prompt(app, PromptAction::AddDef, String::new());
-        return;
-    };
-    let line =
-        crate::listfiles::format_defs(std::slice::from_ref(&app.custom_var_defs[index])).concat();
-    prompt(app, PromptAction::EditDef(index), line);
-}
-
 pub fn confirm_delete_item(app: &mut AppState) {
     let Some(index) = app.selected_item() else {
         app.status = "the library is empty".to_string();
@@ -419,15 +416,30 @@ fn handle_library(app: &mut AppState, key: KeyEvent) -> Result<Action> {
     Ok(Action::None)
 }
 
-fn handle_defs(app: &mut AppState, key: KeyEvent) -> Result<Action> {
+fn handle_defs(app: &mut AppState, key: KeyEvent, armed: bool) -> Result<Action> {
+    match app.defs_focus {
+        DefsFocus::Draft => {
+            draft_key(app, key, armed)?;
+            return Ok(Action::None);
+        }
+        DefsFocus::History => {
+            history_key(app, key)?;
+            return Ok(Action::None);
+        }
+        DefsFocus::List => {}
+    }
     let len = app.visible_defs().len();
     if navigate(&mut app.defs_list, len, &key) {
         return Ok(Action::None);
     }
     match key.code {
-        KeyCode::Char('a' | 'A' | 'n') => open_def_prompt(app, false),
-        KeyCode::Enter | KeyCode::Char('e' | 'E') | KeyCode::F(2) => open_def_prompt(app, true),
+        KeyCode::Char('a' | 'A' | 'n') => open_draft(app, false),
+        KeyCode::Enter | KeyCode::Right | KeyCode::Char('e' | 'E' | 'l') | KeyCode::F(2) => {
+            open_draft(app, true)
+        }
         KeyCode::Char('d' | 'D') | KeyCode::Delete => confirm_delete_def(app),
+        KeyCode::Char('h' | 'H') => app.show_history(false),
+        KeyCode::Char('u' | 'U') => app.show_history(true),
         KeyCode::Char('/') => open_filter(app, FilterTarget::Defs),
         KeyCode::Esc => {
             app.defs_filter.clear();
@@ -438,6 +450,79 @@ fn handle_defs(app: &mut AppState, key: KeyEvent) -> Result<Action> {
         _ => {}
     }
     Ok(Action::None)
+}
+
+pub fn open_draft(app: &mut AppState, edit: bool) {
+    app.tab = Tab::Defs;
+    if edit && app.selected_def().is_none() {
+        app.status = "no definitions of yours yet; a adds one".to_string();
+        return;
+    }
+    app.start_draft(edit);
+    app.status.clear();
+}
+
+fn draft_key(app: &mut AppState, key: KeyEvent, armed: bool) -> Result<()> {
+    if key.code == KeyCode::Esc {
+        discard_draft(app, armed);
+        return Ok(());
+    }
+    let Some(draft) = app.draft.as_mut() else {
+        app.defs_focus = DefsFocus::List;
+        return Ok(());
+    };
+    match key.code {
+        KeyCode::Up => draft.move_field(-1),
+        KeyCode::Down | KeyCode::Enter => draft.move_field(1),
+        KeyCode::Left => draft.cycle(-1),
+        KeyCode::Right => draft.cycle(1),
+        KeyCode::Char(' ') if draft.field == DefField::Kind => draft.cycle(1),
+        KeyCode::Backspace => draft.backspace(),
+        KeyCode::Char(c) if !ctrl(&key) => draft.type_char(c),
+        _ => {}
+    }
+    app.status.clear();
+    Ok(())
+}
+
+fn discard_draft(app: &mut AppState, armed: bool) {
+    if !app.draft_modified() || armed {
+        app.discard_draft();
+        app.status.clear();
+        return;
+    }
+    app.discard_armed = true;
+    app.status = "press Esc again to discard the draft".to_string();
+}
+
+fn history_key(app: &mut AppState, key: KeyEvent) -> Result<()> {
+    let len = app.history.len();
+    if navigate(&mut app.history_list, len, &key) {
+        app.pending_undo = None;
+        return Ok(());
+    }
+    match key.code {
+        KeyCode::Char('u' | 'U') => app.preview_undo(),
+        KeyCode::Enter if app.pending_undo.is_some() => {
+            app.status = outcome_message(app.apply_undo()?);
+        }
+        KeyCode::Enter => app.preview_undo(),
+        KeyCode::Esc if app.pending_undo.is_some() => app.pending_undo = None,
+        KeyCode::Esc | KeyCode::Left | KeyCode::Char('h' | 'H' | 'q') => {
+            app.pending_undo = None;
+            app.defs_focus = DefsFocus::List;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn outcome_message(outcome: SaveOutcome) -> String {
+    match outcome {
+        SaveOutcome::Saved(message) | SaveOutcome::Blocked(message) => message,
+        SaveOutcome::Invalid { message, .. } => format!("not applied: {message}"),
+        SaveOutcome::Unchanged => "nothing to apply".to_string(),
+    }
 }
 
 fn handle_profiles(app: &mut AppState, key: KeyEvent) -> Result<Action> {
@@ -626,8 +711,6 @@ fn submit(app: &mut AppState, action: &PromptAction, input: &str) -> Result<bool
     let outcome = match action {
         PromptAction::AddItem => app.save_item(None, input)?,
         PromptAction::EditItem(index) => app.save_item(Some(*index), input)?,
-        PromptAction::AddDef => app.save_def(None, input)?,
-        PromptAction::EditDef(index) => app.save_def(Some(*index), input)?,
         _ => return submit_profile_prompt(app, action, input.trim()),
     };
     let (done, message) = match outcome {
@@ -697,10 +780,7 @@ fn confirm_key(
             }
         }
         ConfirmAction::DeleteDef(index) => {
-            app.status = match app.delete_def(index)? {
-                SaveOutcome::Saved(message) | SaveOutcome::Blocked(message) => message,
-                _ => String::new(),
-            };
+            app.status = outcome_message(app.delete_def(index)?);
         }
     }
     Ok(Action::None)
@@ -922,20 +1002,46 @@ mod tests {
     }
 
     #[test]
-    fn invalid_def_keeps_the_prompt_open() -> Result<()> {
+    fn def_draft_keys_apply_refuse_and_undo() -> Result<()> {
         let mut app = test_app(&["work"]);
         app.tab = Tab::Defs;
         press(&mut app, KeyCode::Char('a'));
-        type_keys(&mut app, "PATH list");
-        press(&mut app, KeyCode::Enter);
-        assert!(matches!(app.overlay, Some(Overlay::Prompt { .. })));
+        type_keys(&mut app, "PATH");
+        chord(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
         assert!(app.status.contains("built in"));
-        chord(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        type_keys(&mut app, "ACME list ','");
+        assert!(app.draft.is_some());
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_keys(&mut app, "ACME");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        chord(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(app.draft.is_none());
+        assert_eq!(
+            app.resolve("ACME").map(|d| d.separator),
+            Some(",".to_string())
+        );
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('u'));
+        assert!(app.pending_undo.is_some());
         press(&mut app, KeyCode::Enter);
-        assert!(app.overlay.is_none());
-        assert_eq!(db::load_custom_var_defs(&app.conn)?.len(), 1);
+        assert!(db::load_custom_var_defs(&app.conn)?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn esc_twice_discards_a_modified_draft() {
+        let mut app = test_app(&["work"]);
+        app.tab = Tab::Defs;
+        press(&mut app, KeyCode::Char('a'));
+        type_keys(&mut app, "X");
+        assert_eq!(app.modified_tabs(), vec!["the def draft".to_string()]);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.draft.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.draft.is_none());
     }
 
     #[test]

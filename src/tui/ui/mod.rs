@@ -1,9 +1,11 @@
+mod defs;
 mod overlay;
 
 use crate::config::{CustomVarDef, VarKind};
-use crate::envfile::{self, LineKind, Severity};
+use crate::envfile::{self, kind_label, LineKind, Severity};
 use crate::export::OperationMode;
 use crate::tui::commands::COMMANDS;
+use crate::tui::draft::DefsFocus;
 use crate::tui::highlight::{self, TokenKind};
 use crate::tui::state::{AppState, Overlay};
 use crate::tui::view::{Tab, TABS};
@@ -47,7 +49,8 @@ fn tab_label(app: &AppState, tab: Tab) -> String {
         Tab::Export => "export".to_string(),
         Tab::Help => "help".to_string(),
     };
-    let modified = app.buffer(tab).is_some_and(|b| b.is_modified());
+    let modified = app.buffer(tab).is_some_and(|b| b.is_modified())
+        || (tab == Tab::Defs && app.draft_modified());
     if !modified {
         return name;
     }
@@ -307,13 +310,6 @@ fn draw_profiles<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
     f.render_widget(preview, right);
 }
 
-fn kind_label(def: &CustomVarDef) -> String {
-    match def.kind {
-        VarKind::Scalar => "value".to_string(),
-        VarKind::List => format!("list {}", envfile::quote(&def.separator)),
-    }
-}
-
 fn used_in_lines(app: &AppState, users: Vec<String>) -> Vec<Spans<'static>> {
     if users.is_empty() {
         return vec![Spans::from(Span::styled(
@@ -404,7 +400,8 @@ fn draw_defs_list<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) 
         .map(|i| {
             let d = &app.custom_var_defs[*i];
             ListItem::new(Spans::from(vec![
-                tokens(app, TokenKind::Name, &format!(" {:<24}", d.name)),
+                Span::styled(draft_mark(app, &d.name), app.theme.token(TokenKind::Name)),
+                tokens(app, TokenKind::Name, &format!("{:<24}", d.name)),
                 tokens(app, TokenKind::Keyword, &format!("{:<12}", kind_label(d))),
                 Span::styled(usage_label(app, &d.name), app.theme.dim_text()),
             ]))
@@ -417,39 +414,40 @@ fn draw_defs_list<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) 
 }
 
 fn draw_defs<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
-    let (left, right) = split_right(area, 44);
+    if app.defs_focus != DefsFocus::List && area.width < 80 {
+        defs::draw_pane(f, area, app);
+        return;
+    }
+    let (left, right) = split_right(area, area.width / 2);
     draw_defs_list(f, left, app);
-    let q = app.defs_filter.to_lowercase();
-    let matching: Vec<&crate::catalog::KnownVar> = app
-        .catalog
-        .vars
-        .iter()
-        .filter(|v| v.name.to_lowercase().contains(&q) || v.group.to_lowercase().contains(&q))
-        .collect();
-    let width = matching.iter().map(|v| v.name.len()).max().unwrap_or(0) + 1;
-    let known: Vec<Spans> = matching
-        .into_iter()
-        .map(|v| {
-            let def = CustomVarDef {
-                name: v.name.clone(),
-                kind: v.kind.clone(),
-                separator: v.separator.clone(),
-            };
-            let defined = flag(app.custom_var_defs.iter().any(|d| d.name == v.name), "✓");
-            Spans::from(vec![
-                Span::styled(defined, app.theme.token(TokenKind::Name)),
-                Span::styled(format!(" {:<width$}", v.name), app.theme.text()),
-                Span::styled(
-                    format!("{:<9} {}", kind_label(&def), v.group),
-                    app.theme.dim_text(),
-                ),
-            ])
-        })
-        .collect();
-    f.render_widget(
-        Paragraph::new(known).block(block(app, " known ".to_string())),
-        right,
-    );
+    defs::draw_pane(f, right, app);
+}
+
+fn diff_lines(app: &AppState, removed: &[String], added: &[String]) -> Vec<Spans<'static>> {
+    let colors = &app.theme.colors;
+    let removed = removed.iter().map(|l| {
+        Spans::from(Span::styled(
+            format!("- {l}"),
+            app.theme.text().fg(colors.error),
+        ))
+    });
+    let added = added.iter().map(|l| {
+        Spans::from(Span::styled(
+            format!("+ {l}"),
+            app.theme.text().fg(colors.success),
+        ))
+    });
+    removed.chain(added).collect()
+}
+
+fn draft_mark(app: &AppState, name: &str) -> String {
+    let editing = app
+        .draft
+        .as_ref()
+        .filter(|d| d.is_modified())
+        .and_then(|d| d.original.as_ref())
+        .is_some_and(|o| o.name == name);
+    flag(editing, "● ")
 }
 
 fn mode_name(mode: OperationMode) -> &'static str {
@@ -502,22 +500,7 @@ fn draw_export<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
     let Some((removed, added)) = diff else {
         return;
     };
-    let colors = &app.theme.colors;
-    let mut lines: Vec<Spans> = removed
-        .iter()
-        .map(|l| {
-            Spans::from(Span::styled(
-                format!("- {l}"),
-                app.theme.text().fg(colors.error),
-            ))
-        })
-        .collect();
-    lines.extend(added.iter().map(|l| {
-        Spans::from(Span::styled(
-            format!("+ {l}"),
-            app.theme.text().fg(colors.success),
-        ))
-    }));
+    let lines = diff_lines(app, &removed, &added);
     let title = format!(" unsaved changes in {} ", app.env_title());
     f.render_widget(Paragraph::new(lines).block(block(app, title)), rows[1]);
 }
@@ -566,12 +549,18 @@ fn help_lines(app: &AppState) -> Vec<Spans<'static>> {
         row("a / e / y / d", "add / rename / duplicate / delete"),
         row("/", "filter"),
         Spans::from(""),
-        heading("Library and defs (saved right away)"),
+        heading("Library (saved right away)"),
         row("a / e or Enter / d", "add / edit / delete"),
-        row("y", "copy the value (library)"),
-        row("/", "filter"),
+        row("y / /", "copy the value / filter"),
         row("value  # tag, tag", "a library line"),
-        row("NAME list ':' | NAME value", "a definition line"),
+        Spans::from(""),
+        heading("Defs"),
+        row("a / e or Enter / d", "new draft / edit draft / delete"),
+        row("↑ ↓ · ← →", "pick a field · change kind or separator"),
+        row("Tab", "take the first known name"),
+        row("Ctrl+S / Esc Esc", "apply / discard the draft"),
+        row("h / u", "history / preview undo of the last change"),
+        row("Enter (history)", "preview, then apply the undo"),
         Spans::from(""),
         heading("Export"),
         row("m / y", "cycle mode / copy to clipboard"),
@@ -595,22 +584,27 @@ fn draw_help<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
     f.render_widget(body, area);
 }
 
-fn hints(tab: Tab) -> &'static str {
-    match tab {
+fn hints(app: &AppState) -> &'static str {
+    match app.tab {
         Tab::Env => "Ctrl+S save · Esc Esc discard · Ctrl+L library · Ctrl+P commands",
         Tab::Profiles => "Enter use · a add · e rename · y duplicate · d delete · / filter",
         Tab::Library => "a add · e edit · d delete · y copy · / filter",
-        Tab::Defs => "a add · e edit · d delete · / filter",
+        Tab::Defs => defs_hint(app.defs_focus),
         Tab::Export => "m mode · y copy · j/k scroll",
         Tab::Help => "j/k scroll · Ctrl+P commands",
     }
 }
 
+fn defs_hint(focus: DefsFocus) -> &'static str {
+    match focus {
+        DefsFocus::List => "a new · e edit · d delete · h history · u undo · / filter",
+        DefsFocus::Draft => "↑↓ field · ←→ change · Tab name · Ctrl+S apply · Esc Esc discard",
+        DefsFocus::History => "j/k pick · u preview undo · Enter apply · Esc back",
+    }
+}
+
 fn describe_var(app: &AppState, name: &str) -> String {
-    let kind = |d: &CustomVarDef| match d.kind {
-        VarKind::Scalar => "value".to_string(),
-        VarKind::List => format!("list {}", envfile::quote(&d.separator)),
-    };
+    let kind = kind_label;
     if let Some(d) = app.var_defs.iter().find(|d| d.name == name) {
         let origin = AppState::origin(name);
         return format!("{name} · {} · {origin}", kind(d));
@@ -618,7 +612,7 @@ fn describe_var(app: &AppState, name: &str) -> String {
     if let Some(m) = app.catalog.lookup(name) {
         return format!("{name} · {} · {}", kind(&m.def), m.label());
     }
-    format!("{name} · value · new")
+    format!("{name} · single · new")
 }
 
 fn line_message(app: &AppState) -> Option<(String, Option<Severity>)> {
@@ -647,7 +641,7 @@ fn draw_status<B: Backend>(f: &mut Frame<B>, area: Rect, app: &AppState) {
         (true, Some((m, severity))) => (m, marker_style(app, severity).1),
         (true, None) => (String::new(), app.theme.text()),
     };
-    let hint = hints(app.tab);
+    let hint = hints(app);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([

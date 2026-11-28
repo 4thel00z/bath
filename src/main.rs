@@ -8,6 +8,7 @@ mod config;
 mod db;
 mod envfile;
 mod export;
+mod history;
 mod listfiles;
 mod tui;
 mod tui_app;

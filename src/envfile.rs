@@ -91,7 +91,7 @@ pub fn classify(line: &str) -> LineKind {
     }
 }
 
-/// Parse `[list ',']`, `[list]` (separator ':') or `[value]`.
+/// Parse `[list ',']`, `[list]` (separator ':') or `[single]` (`[value]` also works).
 pub fn parse_spec(spec: &str) -> Result<(VarKind, String), String> {
     let inner = spec
         .trim()
@@ -101,11 +101,13 @@ pub fn parse_spec(spec: &str) -> Result<(VarKind, String), String> {
         .trim();
     let (kind, rest) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
     match kind {
-        "value" | "scalar" if rest.trim().is_empty() => Ok((VarKind::Scalar, String::new())),
-        "value" | "scalar" => Err("a value takes no separator".to_string()),
+        "single" | "value" | "scalar" if rest.trim().is_empty() => {
+            Ok((VarKind::Scalar, String::new()))
+        }
+        "single" | "value" | "scalar" => Err("a single takes no separator".to_string()),
         "list" if rest.trim().is_empty() => Ok((VarKind::List, ":".to_string())),
         "list" => unquote(rest.trim()).map(|sep| (VarKind::List, sep)),
-        other => Err(format!("unknown kind '{other}', use list or value")),
+        other => Err(format!("unknown kind '{other}', use list or single")),
     }
 }
 
@@ -128,9 +130,14 @@ pub fn quote(separator: &str) -> String {
 }
 
 pub fn spec_text(def: &CustomVarDef) -> String {
+    format!("[{}]", kind_label(def))
+}
+
+/// `single` or `list ','`.
+pub fn kind_label(def: &CustomVarDef) -> String {
     match def.kind {
-        VarKind::Scalar => "[value]".to_string(),
-        VarKind::List => format!("[list {}]", quote(&def.separator)),
+        VarKind::Scalar => "single".to_string(),
+        VarKind::List => format!("list {}", quote(&def.separator)),
     }
 }
 
@@ -703,6 +710,7 @@ mod tests {
         assert_eq!(parse_spec("[list]"), Ok((VarKind::List, ":".into())));
         assert_eq!(parse_spec("[list ' ']"), Ok((VarKind::List, " ".into())));
         assert_eq!(parse_spec("[value]"), Ok((VarKind::Scalar, String::new())));
+        assert_eq!(parse_spec("[single]"), Ok((VarKind::Scalar, String::new())));
         assert!(parse_spec("[list x]").is_err());
         assert!(parse_spec("[value ',']").is_err());
     }

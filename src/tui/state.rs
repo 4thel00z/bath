@@ -1,10 +1,13 @@
+use crate::catalog;
 use crate::catalog::Catalog;
 use crate::config::{CatalogItem, CustomVarDef, EnvProfile, VarKind};
 use crate::db;
 use crate::envfile::{self, Parsed};
 use crate::export::{generate_full_export, OperationMode};
+use crate::history::{self, Change};
 use crate::listfiles;
 use crate::tui::buffer::TextBuffer;
+use crate::tui::draft::{DefDraft, DefField, DefsFocus};
 use crate::tui::theme::{BathConfig, Theme};
 use crate::tui::view::Tab;
 use anyhow::Result;
@@ -34,8 +37,6 @@ pub enum PromptAction {
     Duplicate(usize),
     AddItem,
     EditItem(usize),
-    AddDef,
-    EditDef(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +152,11 @@ pub struct AppState {
     pub profiles_filter: String,
     pub library_filter: String,
     pub defs_filter: String,
+    pub defs_focus: DefsFocus,
+    pub draft: Option<DefDraft>,
+    pub history: Vec<Change>,
+    pub history_list: ListState,
+    pub pending_undo: Option<Change>,
     pub export_mode: OperationMode,
     pub scroll: u16,
 
@@ -204,6 +210,11 @@ impl AppState {
             profiles_filter: String::new(),
             library_filter: String::new(),
             defs_filter: String::new(),
+            defs_focus: DefsFocus::List,
+            draft: None,
+            history: Vec::new(),
+            history_list: first_row(),
+            pending_undo: None,
             export_mode: OperationMode::Prepend,
             scroll: 0,
             overlay: None,
@@ -213,6 +224,7 @@ impl AppState {
         };
         app.refresh_defs()?;
         app.items = db::load_items(&app.conn)?;
+        app.history = db::load_history(&app.conn)?;
         app.load_env();
         Ok(app)
     }
@@ -301,10 +313,9 @@ impl AppState {
     }
 
     pub fn modified_tabs(&self) -> Vec<String> {
-        if !self.env.is_modified() {
-            return Vec::new();
-        }
-        vec![self.env_title()]
+        let env = self.env.is_modified().then(|| self.env_title());
+        let draft = self.draft_modified().then(|| "the def draft".to_string());
+        env.into_iter().chain(draft).collect()
     }
 
     pub fn save_env(&mut self) -> Result<SaveOutcome> {
@@ -328,6 +339,7 @@ impl AppState {
             .filter(|v| v.spec || !self.var_defs.iter().any(|d| d.name == v.name))
             .filter(|v| v.spec || self.catalog.lookup(&v.name).is_some())
             .filter(|v| !AppState::is_builtin(&v.name))
+            .filter(|v| !self.custom_var_defs.iter().any(|d| d.name == v.name))
             .map(|v| v.def.clone())
             .collect();
         for def in &new_defs {
@@ -438,55 +450,216 @@ impl AppState {
         )))
     }
 
-    /// Add a definition (`index` None) or replace the one at `index`, from a
-    /// `NAME  list  ':'` or `NAME  value` line.
-    pub fn save_def(&mut self, index: Option<usize>, line: &str) -> Result<SaveOutcome> {
-        if line.trim().is_empty() {
-            return Ok(invalid("write NAME list ':' or NAME value"));
-        }
-        let (parsed, diags) = listfiles::parse_defs(&[line.to_string()], AppState::is_builtin);
-        if let Some(d) = diags.first() {
-            return Ok(invalid(&d.message));
-        }
-        let Some(def) = parsed.into_iter().next() else {
-            return Ok(invalid("write NAME list ':' or NAME value"));
+    /// Open the pane on a new def (`edit` false) or the selected one.
+    pub fn start_draft(&mut self, edit: bool) {
+        self.pending_undo = None;
+        self.defs_focus = DefsFocus::Draft;
+        let Some(index) = self.selected_def().filter(|_| edit) else {
+            self.draft = Some(DefDraft::new());
+            return;
         };
-        let old = index.and_then(|i| self.custom_var_defs.get(i)).cloned();
-        let taken = self
-            .custom_var_defs
-            .iter()
-            .enumerate()
-            .any(|(i, d)| Some(i) != index && d.name == def.name);
-        if taken {
-            return Ok(invalid(&format!("{} is already defined", def.name)));
+        self.draft = Some(DefDraft::edit(&self.custom_var_defs[index]));
+    }
+
+    pub fn discard_draft(&mut self) {
+        self.draft = None;
+        self.defs_focus = DefsFocus::List;
+    }
+
+    pub fn draft_modified(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.is_modified())
+    }
+
+    /// What applying the draft would change, when it changes anything.
+    pub fn draft_change(&self) -> Option<Change> {
+        let draft = self.draft.as_ref().filter(|d| d.is_modified())?;
+        Some(Change::plan(
+            draft.original.clone(),
+            Some(draft.def()),
+            &self.profiles,
+            history::now(),
+        ))
+    }
+
+    /// Catalog and known names starting with the draft name, for a new def.
+    pub fn draft_suggestions(&self) -> Vec<Suggestion> {
+        let Some(draft) = self.draft.as_ref() else {
+            return Vec::new();
+        };
+        if draft.original.is_some() || draft.field != DefField::Name || draft.name.is_empty() {
+            return Vec::new();
         }
-        let renamed = old.filter(|o| o.name != def.name);
-        if let Some(old) = &renamed {
-            if let Some(blocked) = self.blocked_by_use(&old.name) {
-                return Ok(blocked);
-            }
-            db::delete_custom_var_def(&self.conn, &old.name)?;
+        self.suggestions(&draft.name)
+            .into_iter()
+            .filter(|s| !AppState::is_builtin(&s.name))
+            .filter(|s| !self.custom_var_defs.iter().any(|d| d.name == s.name))
+            .collect()
+    }
+
+    pub fn accept_draft_suggestion(&mut self) -> bool {
+        let Some(s) = self.draft_suggestions().into_iter().next() else {
+            return false;
+        };
+        let Some(draft) = self.draft.as_mut() else {
+            return false;
+        };
+        draft.fill(&s.def);
+        true
+    }
+
+    pub fn apply_draft(&mut self) -> Result<SaveOutcome> {
+        let Some(change) = self.draft_change() else {
+            return Ok(SaveOutcome::Unchanged);
+        };
+        let outcome = self.apply_change(change)?;
+        if !matches!(outcome, SaveOutcome::Saved(_)) {
+            return Ok(outcome);
         }
-        db::save_custom_var_def(&self.conn, &def)?;
-        self.after_defs_change()?;
-        self.defs_filter.clear();
-        let row = self.custom_var_defs.iter().position(|d| d.name == def.name);
-        self.defs_list.select(row);
-        Ok(SaveOutcome::Saved(format!("saved {}", def.name)))
+        self.discard_draft();
+        Ok(outcome)
     }
 
     pub fn delete_def(&mut self, index: usize) -> Result<SaveOutcome> {
         let Some(def) = self.custom_var_defs.get(index).cloned() else {
             return Ok(SaveOutcome::Unchanged);
         };
-        if let Some(blocked) = self.blocked_by_use(&def.name) {
-            return Ok(blocked);
+        let change = Change::plan(Some(def), None, &self.profiles, history::now());
+        self.apply_change(change)
+    }
+
+    pub fn check_change(&self, change: &Change) -> Option<SaveOutcome> {
+        let name = change
+            .before
+            .as_ref()
+            .or(change.after.as_ref())?
+            .name
+            .clone();
+        let current = self.custom_var_defs.iter().find(|d| d.name == name);
+        if change.before.is_some() && current != change.before.as_ref() {
+            return Some(invalid(&format!(
+                "{name} changed since; undo the newer change first"
+            )));
         }
-        db::delete_custom_var_def(&self.conn, &def.name)?;
+        let active = &self.active_profile().name;
+        if self.env.is_modified() && change.profiles.iter().any(|c| &c.profile == active) {
+            return Some(invalid(&format!(
+                "save or discard {} first",
+                self.env_title()
+            )));
+        }
+        let Some(after) = &change.after else {
+            return self.blocked_by_use(&name);
+        };
+        if after.name.is_empty() {
+            return Some(invalid("a def needs a name"));
+        }
+        if !catalog::is_var_name(&after.name) {
+            return Some(invalid(&format!("{} is not a variable name", after.name)));
+        }
+        if AppState::is_builtin(&after.name) {
+            return Some(invalid(&format!(
+                "{} is built in and cannot be redefined",
+                after.name
+            )));
+        }
+        if after.kind == VarKind::List && after.separator.is_empty() {
+            return Some(invalid("a list needs a separator"));
+        }
+        if change.before.as_ref().is_some_and(|b| b.name == after.name) {
+            return None;
+        }
+        if self.custom_var_defs.iter().any(|d| d.name == after.name) {
+            return Some(invalid(&format!("{} is already defined", after.name)));
+        }
+        let before = change.before.as_ref()?;
+        self.blocked_by_use(&before.name)
+    }
+
+    /// Save a def change, rewrite the entries of the profiles it lists and record
+    /// it in history. Profiles edited since the change was planned are skipped.
+    pub fn apply_change(&mut self, mut change: Change) -> Result<SaveOutcome> {
+        if let Some(refused) = self.check_change(&change) {
+            return Ok(refused);
+        }
+        let skipped = change.stale(&self.profiles);
+        change.profiles.retain(|c| !skipped.contains(&c.profile));
+        let name = change.name().to_string();
+        let updated: Vec<EnvProfile> = change
+            .profiles
+            .iter()
+            .filter_map(|c| {
+                let profile = self.profiles.iter().find(|p| p.name == c.profile)?;
+                Some(EnvProfile {
+                    name: profile.name.clone(),
+                    entries: history::replace_var(&profile.entries, &name, &c.after),
+                })
+            })
+            .collect();
+        let tx = self.conn.unchecked_transaction()?;
+        let removed = change
+            .before
+            .as_ref()
+            .filter(|b| change.after.as_ref().is_none_or(|a| a.name != b.name));
+        if let Some(before) = removed {
+            db::delete_custom_var_def(&tx, &before.name)?;
+        }
+        if let Some(after) = &change.after {
+            db::save_custom_var_def(&tx, after)?;
+        }
+        for profile in &updated {
+            db::save_profile(&tx, profile)?;
+        }
+        db::save_change(&tx, &mut change)?;
+        tx.commit()?;
+        for profile in updated {
+            let Some(slot) = self.profiles.iter_mut().find(|p| p.name == profile.name) else {
+                continue;
+            };
+            *slot = profile;
+        }
         self.after_defs_change()?;
+        self.defs_filter.clear();
+        let row = self
+            .custom_var_defs
+            .iter()
+            .position(|d| d.name == change.name());
+        self.defs_list.select(row.or(Some(0)));
         let len = self.visible_defs().len();
         clamp_selection(&mut self.defs_list, len);
-        Ok(SaveOutcome::Saved(format!("deleted {}", def.name)))
+        let message = applied_message(&change, &skipped);
+        self.history.insert(0, change);
+        self.history_list.select(Some(0));
+        Ok(SaveOutcome::Saved(message))
+    }
+
+    pub fn selected_change(&self) -> Option<&Change> {
+        let row = self.history_list.selected().unwrap_or(0);
+        self.history.get(row)
+    }
+
+    pub fn show_history(&mut self, undo: bool) {
+        self.draft = None;
+        self.defs_focus = DefsFocus::History;
+        if undo {
+            self.history_list.select(Some(0));
+        }
+        self.pending_undo = None;
+        if !undo {
+            return;
+        }
+        self.preview_undo();
+    }
+
+    /// Plan the undo of the selected history entry; Enter applies it.
+    pub fn preview_undo(&mut self) {
+        self.pending_undo = self.selected_change().map(|c| c.reverse(history::now()));
+    }
+
+    pub fn apply_undo(&mut self) -> Result<SaveOutcome> {
+        let Some(undo) = self.pending_undo.take() else {
+            return Ok(SaveOutcome::Unchanged);
+        };
+        self.apply_change(undo)
     }
 
     fn after_defs_change(&mut self) -> Result<()> {
@@ -825,11 +998,19 @@ fn invalid(message: &str) -> SaveOutcome {
 }
 
 fn describe(def: &CustomVarDef, origin: &str) -> String {
-    let kind = match def.kind {
-        VarKind::Scalar => "value".to_string(),
-        VarKind::List => format!("list {}", envfile::quote(&def.separator)),
-    };
-    format!("{kind:<10} {origin}")
+    format!("{:<10} {origin}", envfile::kind_label(def))
+}
+
+fn applied_message(change: &Change, skipped: &[String]) -> String {
+    let mut parts = vec![change.summary()];
+    if !change.profiles.is_empty() {
+        parts.push(format!("rewrote {} profiles", change.profiles.len()));
+    }
+    if !skipped.is_empty() {
+        parts.push(format!("skipped {} (edited since)", skipped.join(", ")));
+    }
+    parts.push("u undo".to_string());
+    parts.join(" · ")
 }
 
 #[cfg(test)]
@@ -943,28 +1124,62 @@ pub mod tests {
         Ok(())
     }
 
+    fn define(
+        app: &mut AppState,
+        index: Option<usize>,
+        name: &str,
+        kind: VarKind,
+        separator: &str,
+    ) -> Result<SaveOutcome> {
+        app.defs_list.select(index);
+        app.start_draft(index.is_some());
+        let draft = app.draft.as_mut().unwrap();
+        draft.name = name.to_string();
+        draft.kind = kind;
+        draft.separator = separator.to_string();
+        app.apply_draft()
+    }
+
+    fn stored(app: &AppState, profile: &str, name: &str) -> Vec<Entry> {
+        history::var_entries(&db::load_profile(&app.conn, profile).unwrap().entries, name)
+    }
+
+    fn part(value: &str, separator: &str) -> Entry {
+        Entry::CustomPart {
+            name: "ACME".into(),
+            value: value.into(),
+            separator: separator.into(),
+        }
+    }
+
+    fn acme_in(app: &mut AppState, profile: usize) {
+        app.use_profile(profile);
+        app.env.insert_str("ACME = a,b\n");
+        app.save_env().unwrap();
+    }
+
     #[test]
     fn defs_delete_is_blocked_while_in_use() -> Result<()> {
         let mut app = test_app(&["work"]);
-        app.save_def(None, "ACME  list  ','")?;
-        app.env.insert_str("ACME = a,b");
-        app.save_env()?;
+        define(&mut app, None, "ACME", VarKind::List, ",")?;
+        acme_in(&mut app, 0);
         assert!(matches!(app.delete_def(0)?, SaveOutcome::Blocked(m) if m.contains("work")));
         assert!(matches!(
-            app.save_def(Some(0), "ACME2  list  ','")?,
+            define(&mut app, Some(0), "ACME2", VarKind::List, ",")?,
             SaveOutcome::Blocked(_)
         ));
         assert_eq!(db::load_custom_var_defs(&app.conn)?.len(), 1);
+        assert!(app.draft_modified());
         Ok(())
     }
 
     #[test]
     fn defs_edit_changes_kind_and_renames_unused() -> Result<()> {
         let mut app = test_app(&["work"]);
-        app.save_def(None, "ACME  list  ','")?;
-        app.save_def(Some(0), "ACME  value")?;
+        define(&mut app, None, "ACME", VarKind::List, ",")?;
+        define(&mut app, Some(0), "ACME", VarKind::Scalar, "")?;
         assert_eq!(app.resolve("ACME").map(|d| d.kind), Some(VarKind::Scalar));
-        app.save_def(Some(0), "TOKEN  value")?;
+        define(&mut app, Some(0), "TOKEN", VarKind::Scalar, "")?;
         let names: Vec<String> = db::load_custom_var_defs(&app.conn)?
             .into_iter()
             .map(|d| d.name)
@@ -972,26 +1187,164 @@ pub mod tests {
         assert_eq!(names, vec!["TOKEN".to_string()]);
         assert!(matches!(app.delete_def(0)?, SaveOutcome::Saved(_)));
         assert!(app.custom_var_defs.is_empty());
+        assert_eq!(db::load_history(&app.conn)?.len(), 4);
         Ok(())
     }
 
     #[test]
     fn defs_reject_builtin_duplicate_and_blank() -> Result<()> {
         let mut app = test_app(&["work"]);
-        app.save_def(None, "A  value")?;
-        assert!(matches!(
-            app.save_def(None, "PATH  list  ':'")?,
-            SaveOutcome::Invalid { .. }
-        ));
-        assert!(matches!(
-            app.save_def(None, "A  list")?,
-            SaveOutcome::Invalid { .. }
-        ));
-        assert!(matches!(
-            app.save_def(None, "   ")?,
-            SaveOutcome::Invalid { .. }
-        ));
+        define(&mut app, None, "A", VarKind::Scalar, "")?;
+        let refused = [
+            ("PATH", VarKind::List, ":"),
+            ("A", VarKind::List, ":"),
+            ("B", VarKind::List, ""),
+            ("1X", VarKind::Scalar, ""),
+        ];
+        for (name, kind, separator) in refused {
+            let outcome = define(&mut app, None, name, kind, separator)?;
+            assert!(matches!(outcome, SaveOutcome::Invalid { .. }), "{name}");
+        }
+        let blank = define(&mut app, None, "   ", VarKind::Scalar, "")?;
+        assert_eq!(blank, SaveOutcome::Unchanged);
         assert_eq!(app.custom_var_defs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn separator_change_rewrites_stored_parts_and_survives_an_env_save() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        define(&mut app, None, "ACME", VarKind::List, ",")?;
+        acme_in(&mut app, 0);
+        app.defs_list.select(Some(0));
+        app.start_draft(true);
+        app.draft.as_mut().unwrap().separator = " ".to_string();
+        let preview = app
+            .draft_change()
+            .unwrap()
+            .export_diffs(&app.profiles, app.export_mode);
+        assert!(matches!(app.apply_draft()?, SaveOutcome::Saved(m) if m.contains("rewrote 1")));
+        assert_eq!(
+            stored(&app, "work", "ACME"),
+            vec![part("a", " "), part("b", " ")]
+        );
+        let export = app.export_text();
+        assert!(preview[0]
+            .added
+            .iter()
+            .all(|l| export.lines().any(|e| e == l)));
+        assert!(export.contains("a b"));
+        assert!(!app.env.lines().iter().any(|l| l.contains('[')));
+        app.env.insert_str("CC = clang\n");
+        app.save_env()?;
+        assert_eq!(
+            stored(&app, "work", "ACME"),
+            vec![part("a", " "), part("b", " ")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn list_to_single_joins_and_undo_restores_the_parts() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        define(&mut app, None, "ACME", VarKind::List, ",")?;
+        acme_in(&mut app, 0);
+        let before = stored(&app, "work", "ACME");
+        define(&mut app, Some(0), "ACME", VarKind::Scalar, "")?;
+        let single = Entry::CustomScalar {
+            name: "ACME".into(),
+            value: "a,b".into(),
+        };
+        assert_eq!(stored(&app, "work", "ACME"), vec![single]);
+        app.show_history(true);
+        assert!(app.pending_undo.is_some());
+        assert!(matches!(app.apply_undo()?, SaveOutcome::Saved(_)));
+        assert_eq!(stored(&app, "work", "ACME"), before);
+        assert_eq!(
+            app.resolve("ACME").map(|d| d.separator),
+            Some(",".to_string())
+        );
+        assert_eq!(app.history.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn undo_skips_a_profile_edited_since() -> Result<()> {
+        let mut app = test_app(&["work", "home"]);
+        define(&mut app, None, "ACME", VarKind::List, ",")?;
+        acme_in(&mut app, 0);
+        acme_in(&mut app, 1);
+        define(&mut app, Some(0), "ACME", VarKind::List, ";")?;
+        app.profiles[1].entries = vec![part("z", ";")];
+        db::save_profile(&app.conn, &app.profiles[1])?;
+        app.show_history(true);
+        let outcome = app.apply_undo()?;
+        assert!(matches!(outcome, SaveOutcome::Saved(m) if m.contains("skipped home")));
+        assert_eq!(
+            stored(&app, "work", "ACME"),
+            vec![part("a", ","), part("b", ",")]
+        );
+        assert_eq!(stored(&app, "home", "ACME"), vec![part("z", ";")]);
+        Ok(())
+    }
+
+    #[test]
+    fn undo_is_refused_when_the_def_changed_since() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        define(&mut app, None, "ACME", VarKind::List, ",")?;
+        define(&mut app, Some(0), "ACME", VarKind::List, ";")?;
+        app.history_list.select(Some(1));
+        app.preview_undo();
+        assert!(matches!(app.apply_undo()?, SaveOutcome::Invalid { .. }));
+        assert_eq!(app.custom_var_defs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn def_change_waits_for_unsaved_env_of_an_affected_profile() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        define(&mut app, None, "ACME", VarKind::List, ",")?;
+        acme_in(&mut app, 0);
+        app.env.insert_str("CC = clang\n");
+        let outcome = define(&mut app, Some(0), "ACME", VarKind::List, " ")?;
+        assert!(
+            matches!(outcome, SaveOutcome::Invalid { message, .. } if message.contains("work.env"))
+        );
+        assert_eq!(
+            stored(&app, "work", "ACME"),
+            vec![part("a", ","), part("b", ",")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn env_spec_on_an_existing_def_leaves_the_def_alone() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        define(&mut app, None, "ACME", VarKind::List, ",")?;
+        app.env.insert_str("ACME [list ' '] = a b\n");
+        app.save_env()?;
+        assert_eq!(
+            app.resolve("ACME").map(|d| d.separator),
+            Some(",".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn single_to_list_survives_an_env_save_and_undoes() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        define(&mut app, None, "ACME", VarKind::Scalar, "")?;
+        app.env.insert_str("ACME = a,b\n");
+        app.save_env()?;
+        define(&mut app, Some(0), "ACME", VarKind::List, ",")?;
+        app.env.insert_str("CC = clang\n");
+        app.save_env()?;
+        assert_eq!(
+            stored(&app, "work", "ACME"),
+            vec![part("a", ","), part("b", ",")]
+        );
+        app.show_history(true);
+        assert!(matches!(app.apply_undo()?, SaveOutcome::Saved(m) if !m.contains("skipped")));
         Ok(())
     }
 
