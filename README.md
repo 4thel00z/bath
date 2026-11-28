@@ -21,11 +21,11 @@
 ## Features
 
 - **Profiles in SQLite**: store multiple named profiles and switch/export them consistently
-- **Interactive TUI**: edit variables with live preview of the resulting export output
+- **Profiles as text**: edit a profile like a `.env` file; list vars take one value per indented line
 - **Export for shell eval**: print `export ...` statements for the selected profile
 - **Modes**: prepend/append/replace behavior per variable
 - **Known-var catalog**: ~220 env vars plus ~30 name patterns from AWS, Postgres, MySQL, Docker, Kubernetes, Go, Rust, Python, Node, Java, Terraform, GCP, Azure, Git and more, with their kind and separator filled in; extend it with your own
-- **Highlighting**: `export` lines, previews and the `:` command line are colored using the active theme
+- **Highlighting and checks**: names, values, separators and `export` lines are colored with the active theme; errors are marked per line and block saving
 - **Crash-safe terminal**: raw mode and the alternate screen are always restored, even on errors or panics
 
 ## Installation
@@ -42,46 +42,40 @@ cargo install bath
 bath
 ```
 
-- **TUI navigation (k9s-style)**
+- **Tabs**: `1 <profile>.env` · `2 profiles` · `3 library` · `4 defs` · `5 export` · `6 help`
+- **Everywhere**
+  - **`Tab`** / **`Shift+Tab`**: next / previous tab (`Tab` accepts an open completion first)
+  - **`Alt+1`…`Alt+6`**: jump to a tab
+  - **`Ctrl+P`**: commands (also `:` outside the text tabs)
+  - **`Ctrl+S`**: save the current tab
+  - **`Ctrl+Q`** / **`Ctrl+C`**: quit; asks first when a tab has unsaved changes (marked `●`)
 
-- **Views**: single active view with an always-visible bottom **Details** pane.
-- **Global keys**
-  - **`:`**: command palette (jump views / run commands; the suggestion list scrolls with your selection)
-  - **`/`**: filter current view (live while typing, `Enter` applies, `Esc` cancels/clears)
-  - **`j`/`k`** or **Arrow keys**: move selection
-  - **`Enter`**: drill into the selection (e.g. a variable's parts)
-  - **`Tab`**: cycle through views
-  - **`g`/`End`**: jump to bottom
-  - **`G`/`Home`**: jump to top
-  - **`q`** / **`Ctrl+C`**: quit
+- **The env tab** edits the active profile as text:
 
-- **Common `:` commands**
-  - **`:profiles` `:vars` `:parts` `:items` `:defs` `:preview` `:export` `:help`**
-  - **`:use <profile>`**
-  - **`:themes`** (list available theme presets)
-  - **`:theme <name>`** (switch theme; also persists to config)
-  - **`:new-var`** (create a custom env var definition)
-  - **`:new-item`** (create an item)
-  - **`:quit`**
+```
+PATH         = /opt/llvm/bin
+               $HOME/bin
+PGHOST       = localhost
+ACME [list ','] = a,b
+```
 
-- **Vars view**
-  - While filtering with **`/`**, known catalog vars you have not added yet appear as dimmed **`+`** rows tagged with their group (e.g. `/pg` lists `PGHOST`, `PGPORT`, …). A typed name that only matches a pattern (e.g. `PGFOO` via `PG*`) is offered too.
-  - **`Enter`** on a `+` row opens its parts; the var definition (with the catalog's kind and separator) is saved together with its first value, so browsing never leaves empty definitions behind.
+  - One var per line; indented lines add parts to a list var. Values are split on the var's separator, so pasting `/a:/b` works too.
+  - Typing a name suggests builtin, your own and catalog vars; **`Tab`** inserts `NAME = `. Catalog vars keep their kind and separator.
+  - `[list ',']` or `[value]` after a new name sets its kind; it is saved as a def and removed from the text.
+  - **`Enter`** continues a list at the value column; **`Enter`** on an empty indented line ends the list.
+  - **`Esc Esc`** discards unsaved changes, **`Ctrl+Z`** undoes, **`Ctrl+K`** / **`Ctrl+D`** delete / duplicate a line, **`Alt+↑`/`Alt+↓`** move it, **`Ctrl+L`** inserts a library value.
+  - Saving with errors does not write anything and jumps to the first bad line.
 
-- **`:new-var` dialog**
-  - Typing a name suggests catalog matches (**`Up`/`Down`** to pick, **`Tab`** to complete); kind and separator are filled in from the catalog until you change them yourself.
+- **Profiles tab**: **`Enter`** use, **`a`** add, **`e`** rename, **`y`** duplicate (name prefilled as `<name>-copy`), **`d`** delete, **`/`** filter. Blank and taken names are rejected, and the last profile is kept.
+- **Library tab**: values you reuse, one per line, with optional tags (`/opt/llvm/bin  # llvm, clang`). The side pane lists the profiles that use the value on the cursor line.
+- **Defs tab**: your variable definitions, `NAME  list  ','` or `NAME  value`. Deleting a def that a profile still uses is refused. The side pane lists the catalog (**`Ctrl+F`** filters it).
+- **Export tab**: the shell output for the active profile; **`m`** cycles prepend/append/replace, **`y`** copies it to the clipboard (OSC 52), and unsaved env changes appear as a diff.
 
-- **Parts view** (a variable's entries)
-  - **`a`/`e`/`d`/`y`**: add / edit / delete / duplicate a part (scalar variables are guarded against gaining a second entry)
-  - **`J`/`K`**: reorder parts (disabled while a filter is active)
-  - **`m`**: pick up a part to move — a persistent **HOLDING** indicator appears and the part stays in place until you drop it with **`p`**, so quitting or pressing `Esc` mid-move never loses anything
-
-- **Profiles view**
-  - **`A`/`E`/`D`**: add / rename / delete a profile (duplicate and empty names are rejected)
-
-- **Dialogs**
-  - **`Ctrl+T`**: toggle the kind field (`t` types normally into text fields)
-  - **`Esc`**/**`Ctrl+C`**: cancel; empty values and separators are rejected on save
+- **Commands** (`Ctrl+P`; aliases separated by `/`)
+  - `add-var`/`new-var`/`av`, `add-item`/`new-item`/`ai`, `add-def`/`new-def`/`ad`, `add-profile`/`new-profile`/`ap`
+  - `rm`/`del` `[VAR]`: remove a var from the env file, or the line/profile under the cursor
+  - `use`/`switch <profile>`, `dup`, `rename`, `save`/`w`, `theme <name>`, `q`/`quit`/`exit`
+  - `env`, `profiles`, `library`/`lib`/`items`, `defs`, `export`, `help`
 
 - **Theming**
   - Config file: **`~/.config/bath/config.toml`** (or `$XDG_CONFIG_HOME/bath/config.toml`)

@@ -6,16 +6,14 @@ use clap::{Parser, Subcommand};
 mod catalog;
 mod config;
 mod db;
+mod envfile;
 mod export;
-mod profile_editor;
+mod listfiles;
 mod tui;
 mod tui_app;
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "gcc-env-manager",
-    about = "Manage GCC-related environment variable configurations"
-)]
+#[command(name = "bath", about = "Manage environment variable profiles")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,

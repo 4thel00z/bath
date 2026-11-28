@@ -157,10 +157,7 @@ pub fn command_tokens(
     let argument = rest.trim();
     let arg_lead = rest.len() - rest.trim_start().len();
     out.push(TokenKind::Plain, &rest[..arg_lead]);
-    let argument_kind = match is_argument(command, argument) {
-        true => TokenKind::Argument,
-        false => TokenKind::Plain,
-    };
+    let argument_kind = argument_kind(is_argument(command, argument));
     out.push(argument_kind, argument);
     out.push(TokenKind::Plain, &rest[arg_lead + argument.len()..]);
     out.0
@@ -174,6 +171,13 @@ fn command_kind(command: &str, is_command: impl Fn(&str) -> bool) -> TokenKind {
         return TokenKind::Error;
     }
     TokenKind::Command
+}
+
+fn argument_kind(known: bool) -> TokenKind {
+    if known {
+        return TokenKind::Argument;
+    }
+    TokenKind::Plain
 }
 
 pub fn spans(tokens: Vec<Token>, theme: &Theme) -> Spans<'static> {

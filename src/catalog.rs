@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn builtin_catalog_does_not_shadow_gcc_builtins() {
         let catalog = Catalog::builtin();
-        for opt in crate::tui::state::builtin_var_options() {
+        for opt in crate::tui::state::builtin_defs() {
             assert!(
                 !catalog.vars.iter().any(|v| v.name == opt.name),
                 "{} is already a builtin var",
