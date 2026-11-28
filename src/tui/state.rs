@@ -1,639 +1,491 @@
 use crate::catalog::Catalog;
-use crate::config::{CatalogItem, CustomVarDef, Entry, EnvProfile, VarKind};
+use crate::config::{CatalogItem, CustomVarDef, EnvProfile, VarKind};
 use crate::db;
+use crate::envfile::{self, Parsed};
+use crate::export::{generate_full_export, OperationMode};
+use crate::listfiles;
+use crate::tui::buffer::TextBuffer;
 use crate::tui::theme::{BathConfig, Theme};
-use crate::tui::view::View;
+use crate::tui::view::Tab;
 use anyhow::Result;
 use ratatui::widgets::ListState;
 use rusqlite::Connection;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum InputMode {
-    Normal,
-    Command,
-    Search,
-}
-
-#[derive(Clone)]
-pub enum Holding {
-    Item(CatalogItem),
-    /// A part picked up for a deferred move. The part stays in place (in
-    /// memory and in the DB) until it is placed; only then is it removed from
-    /// its recorded origin and inserted at the target in one operation.
-    Part {
-        /// Name of the profile the part was picked from.
-        profile: String,
-        /// Var the part was picked from.
-        var: String,
-        /// Index within the origin var's parts at pick time.
-        from: usize,
-        /// The original entry, kept verbatim (incl. metadata like
-        /// PathEntry.program/.version).
-        entry: Entry,
-    },
-}
-
-/// Outcome of [`AppState::place_held_part`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlacePartOutcome {
-    /// The move completed and was persisted.
-    Moved,
-    /// The held entry could no longer be found at its origin (profile deleted
-    /// or parts edited away); the hold was cancelled and nothing was inserted.
-    OriginGone,
-    /// The held entry cannot be represented in the target var; the hold is kept.
-    CannotConvert,
-    /// No part is currently held; nothing happened.
-    NotHolding,
-}
-
 /// Outcome of [`AppState::update_profile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameOutcome {
-    /// The profile was renamed and the change persisted.
     Renamed,
-    /// The new name equals the current name; nothing was done, so nothing
-    /// must be reported as a rename.
     Unchanged,
-    /// The rename was rejected (blank name, name already taken by another
-    /// profile, or index out of range); state and DB are untouched.
     Rejected,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EditorStyle {
-    Single,
-    PathPart,
-    PartsList,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved(String),
+    Unchanged,
+    Invalid { line: usize, message: String },
+    Blocked(String),
 }
 
-#[derive(Clone)]
-pub struct VarTypeOption {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptAction {
+    Add,
+    Rename(usize),
+    Duplicate(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    DeleteProfile(usize),
+    UseProfile(usize),
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterTarget {
+    Profiles,
+    Known,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Overlay {
+    Palette {
+        input: String,
+        selected: usize,
+    },
+    Prompt {
+        action: PromptAction,
+        input: String,
+    },
+    Confirm {
+        message: String,
+        action: ConfirmAction,
+    },
+    Picker {
+        input: String,
+        selected: usize,
+    },
+    Filter {
+        target: FilterTarget,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
     pub name: String,
-    pub kind: VarKind,
-    pub separator: String,
-    pub editor: EditorStyle,
+    pub label: String,
+    pub def: CustomVarDef,
 }
 
-impl VarTypeOption {
-    pub fn from_def(def: &CustomVarDef) -> VarTypeOption {
-        VarTypeOption {
-            name: def.name.clone(),
-            kind: def.kind.clone(),
-            separator: def.separator.clone(),
-            editor: match def.kind {
-                VarKind::Scalar => EditorStyle::Single,
-                VarKind::List => EditorStyle::PartsList,
-            },
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    pub items: Vec<Suggestion>,
+    pub selected: usize,
 }
 
-pub fn builtin_var_options() -> Vec<VarTypeOption> {
-    vec![
-        VarTypeOption {
-            name: "PATH".to_string(),
-            kind: VarKind::List,
-            separator: ":".to_string(),
-            editor: EditorStyle::PathPart,
-        },
-        // colon-separated lists
-        VarTypeOption {
-            name: "CPATH".to_string(),
-            kind: VarKind::List,
-            separator: ":".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        VarTypeOption {
-            name: "C_INCLUDE_PATH".to_string(),
-            kind: VarKind::List,
-            separator: ":".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        VarTypeOption {
-            name: "CPLUS_INCLUDE_PATH".to_string(),
-            kind: VarKind::List,
-            separator: ":".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        VarTypeOption {
-            name: "OBJC_INCLUDE_PATH".to_string(),
-            kind: VarKind::List,
-            separator: ":".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        VarTypeOption {
-            name: "LIBRARY_PATH".to_string(),
-            kind: VarKind::List,
-            separator: ":".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        VarTypeOption {
-            name: "LD_LIBRARY_PATH".to_string(),
-            kind: VarKind::List,
-            separator: ":".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        VarTypeOption {
-            name: "LD_RUN_PATH".to_string(),
-            kind: VarKind::List,
-            separator: ":".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        // space-separated lists
-        VarTypeOption {
-            name: "CPPFLAGS".to_string(),
-            kind: VarKind::List,
-            separator: " ".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        VarTypeOption {
-            name: "CFLAGS".to_string(),
-            kind: VarKind::List,
-            separator: " ".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        VarTypeOption {
-            name: "CXXFLAGS".to_string(),
-            kind: VarKind::List,
-            separator: " ".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        VarTypeOption {
-            name: "LDFLAGS".to_string(),
-            kind: VarKind::List,
-            separator: " ".to_string(),
-            editor: EditorStyle::PartsList,
-        },
-        // scalars
-        VarTypeOption {
-            name: "RANLIB".to_string(),
-            kind: VarKind::Scalar,
-            separator: "".to_string(),
-            editor: EditorStyle::Single,
-        },
-        VarTypeOption {
-            name: "CC".to_string(),
-            kind: VarKind::Scalar,
-            separator: "".to_string(),
-            editor: EditorStyle::Single,
-        },
-        VarTypeOption {
-            name: "CXX".to_string(),
-            kind: VarKind::Scalar,
-            separator: "".to_string(),
-            editor: EditorStyle::Single,
-        },
-        VarTypeOption {
-            name: "AR".to_string(),
-            kind: VarKind::Scalar,
-            separator: "".to_string(),
-            editor: EditorStyle::Single,
-        },
-        VarTypeOption {
-            name: "STRIP".to_string(),
-            kind: VarKind::Scalar,
-            separator: "".to_string(),
-            editor: EditorStyle::Single,
-        },
-        VarTypeOption {
-            name: "GCC_EXEC_PREFIX".to_string(),
-            kind: VarKind::Scalar,
-            separator: "".to_string(),
-            editor: EditorStyle::Single,
-        },
-        VarTypeOption {
-            name: "COLLECT_GCC_OPTIONS".to_string(),
-            kind: VarKind::Scalar,
-            separator: "".to_string(),
-            editor: EditorStyle::Single,
-        },
-        VarTypeOption {
-            name: "LANG".to_string(),
-            kind: VarKind::Scalar,
-            separator: "".to_string(),
-            editor: EditorStyle::Single,
-        },
-    ]
+pub const MAX_SUGGESTIONS: usize = 6;
+
+pub fn builtin_defs() -> Vec<CustomVarDef> {
+    let lists = [
+        ("PATH", ":"),
+        ("CPATH", ":"),
+        ("C_INCLUDE_PATH", ":"),
+        ("CPLUS_INCLUDE_PATH", ":"),
+        ("OBJC_INCLUDE_PATH", ":"),
+        ("LIBRARY_PATH", ":"),
+        ("LD_LIBRARY_PATH", ":"),
+        ("LD_RUN_PATH", ":"),
+        ("CPPFLAGS", " "),
+        ("CFLAGS", " "),
+        ("CXXFLAGS", " "),
+        ("LDFLAGS", " "),
+    ];
+    let scalars = [
+        "RANLIB",
+        "CC",
+        "CXX",
+        "AR",
+        "STRIP",
+        "GCC_EXEC_PREFIX",
+        "COLLECT_GCC_OPTIONS",
+        "LANG",
+    ];
+    let lists = lists.iter().map(|(name, sep)| CustomVarDef {
+        name: name.to_string(),
+        kind: VarKind::List,
+        separator: sep.to_string(),
+    });
+    let scalars = scalars.iter().map(|name| CustomVarDef {
+        name: name.to_string(),
+        kind: VarKind::Scalar,
+        separator: String::new(),
+    });
+    lists.chain(scalars).collect()
 }
 
 pub struct AppState {
     pub conn: Connection,
     pub profiles: Vec<EnvProfile>,
     pub active_profile_index: usize,
-    pub profile_list_state: ListState,
     pub custom_var_defs: Vec<CustomVarDef>,
-    pub var_options: Vec<VarTypeOption>,
+    pub var_defs: Vec<CustomVarDef>,
     pub catalog: Catalog,
+    pub items: Vec<CatalogItem>,
 
-    // UI state
-    pub active_view: View,
-    pub input_mode: InputMode,
     pub theme_preset: String,
     pub theme: Theme,
     pub config: BathConfig,
 
-    pub vars_list_state: ListState,
-    pub defs_list_state: ListState,
-    pub parts_list_state: ListState,
-    pub items_list_state: ListState,
-
+    pub tab: Tab,
+    pub env: TextBuffer,
+    pub library: TextBuffer,
+    pub defs: TextBuffer,
+    pub profile_list: ListState,
     pub profiles_filter: String,
-    pub vars_filter: String,
-    pub defs_filter: String,
-    pub parts_filter: String,
-    pub items_filter: String,
+    pub known_filter: String,
+    pub export_mode: OperationMode,
+    pub scroll: u16,
 
-    pub command_input: String,
-    pub command_suggestions: Vec<String>,
-    pub command_selected: usize,
-    pub search_target: View,
-
+    pub overlay: Option<Overlay>,
+    pub completion: Option<Completion>,
+    pub discard_armed: bool,
     pub status: String,
-    pub holding: Option<Holding>,
-
-    pub items: Vec<CatalogItem>,
 }
 
 impl AppState {
     pub fn new() -> Result<Self> {
         let conn = db::establish_connection()?;
         let config = crate::tui::theme::load_config().unwrap_or_default();
-        let (theme, theme_preset) =
-            crate::tui::theme::resolve_from_config(&config).unwrap_or_else(|_| {
-                let theme =
-                    crate::tui::theme::resolve_theme(crate::tui::theme::default_preset(), None)
-                        .unwrap();
-                (theme, crate::tui::theme::default_preset().to_string())
-            });
         let (catalog, catalog_warning) = Catalog::load();
+        let mut app = AppState::open(conn, config, catalog)?;
+        app.status = catalog_warning.unwrap_or_default();
+        Ok(app)
+    }
+
+    pub fn open(conn: Connection, config: BathConfig, catalog: Catalog) -> Result<Self> {
+        let default_preset = crate::tui::theme::default_preset();
+        let (theme, theme_preset) = match crate::tui::theme::resolve_from_config(&config) {
+            Ok(resolved) => resolved,
+            Err(_) => (
+                crate::tui::theme::resolve_theme(default_preset, None)?,
+                default_preset.to_string(),
+            ),
+        };
         let mut profiles = db::load_all_profiles(&conn)?;
         if profiles.is_empty() {
             let default = EnvProfile::new("default");
             db::save_profile(&conn, &default)?;
             profiles.push(default);
         }
-        let mut profile_list_state = ListState::default();
-        profile_list_state.select(Some(0));
-        let mut vars_list_state = ListState::default();
-        vars_list_state.select(Some(0));
-        let mut defs_list_state = ListState::default();
-        defs_list_state.select(Some(0));
-        let mut parts_list_state = ListState::default();
-        parts_list_state.select(Some(0));
-        let mut items_list_state = ListState::default();
-        items_list_state.select(Some(0));
-
+        let mut profile_list = ListState::default();
+        profile_list.select(Some(0));
         let mut app = AppState {
             conn,
             profiles,
             active_profile_index: 0,
-            profile_list_state,
             custom_var_defs: Vec::new(),
-            var_options: Vec::new(),
+            var_defs: builtin_defs(),
             catalog,
-
-            active_view: View::Vars,
-            input_mode: InputMode::Normal,
+            items: Vec::new(),
             theme_preset,
             theme,
             config,
-
-            vars_list_state,
-            defs_list_state,
-            parts_list_state,
-            items_list_state,
-
+            tab: Tab::Env,
+            env: TextBuffer::default(),
+            library: TextBuffer::default(),
+            defs: TextBuffer::default(),
+            profile_list,
             profiles_filter: String::new(),
-            vars_filter: String::new(),
-            defs_filter: String::new(),
-            parts_filter: String::new(),
-            items_filter: String::new(),
-
-            command_input: String::new(),
-            command_suggestions: Vec::new(),
-            command_selected: 0,
-            search_target: View::Vars,
-
-            status: catalog_warning.unwrap_or_default(),
-            holding: None,
-
-            items: Vec::new(),
+            known_filter: String::new(),
+            export_mode: OperationMode::Prepend,
+            scroll: 0,
+            overlay: None,
+            completion: None,
+            discard_armed: false,
+            status: String::new(),
         };
-        app.refresh_var_options()?;
-        app.refresh_items()?;
+        app.refresh_defs()?;
+        app.items = db::load_items(&app.conn)?;
+        app.load_env();
+        app.load_library();
+        app.load_defs();
         Ok(app)
     }
 
     /// Apply a theme preset. Returns `false` (leaving state, config and the
-    /// config file untouched) when the name is not a known preset, so a typo
-    /// is never persisted only to be silently ignored at the next startup.
+    /// config file untouched) when the name is not a known preset.
     pub fn set_theme_preset(&mut self, preset: &str, persist: bool) -> Result<bool> {
         let preset = preset.trim();
-        if preset.is_empty() {
+        if preset.is_empty() || crate::tui::daisyui_themes::get(preset).is_none() {
             return Ok(false);
         }
-        if crate::tui::daisyui_themes::get(preset).is_none() {
-            return Ok(false);
-        }
-
         self.theme_preset = preset.to_string();
         self.config
             .theme
             .get_or_insert_with(Default::default)
             .preset = Some(self.theme_preset.clone());
-
         self.theme = crate::tui::theme::resolve_theme(preset, self.config.theme.as_ref())?;
-
         if persist {
             crate::tui::theme::save_config(&self.config)?;
         }
         Ok(true)
     }
 
-    pub fn refresh_items(&mut self) -> Result<()> {
-        self.items = db::load_items(&self.conn)?;
-        Ok(())
-    }
-
-    /// The var the Parts/Preview/Export panes operate on.
-    ///
-    /// Derived from the highlighted row of the (filtered) Vars list rather
-    /// than cached, so every way of moving the highlight — j/k, jumps, live
-    /// filters, filter clears, profile switches — keeps the var context in
-    /// sync with what the user sees. The index is clamped exactly like the
-    /// render pass clamps the list state.
-    pub fn selected_var_name(&self) -> Option<String> {
-        let rows = crate::tui::select::compute_var_rows(self);
-        if rows.is_empty() {
-            return None;
-        }
-        let i = self
-            .vars_list_state
-            .selected()
-            .unwrap_or(0)
-            .min(rows.len() - 1);
-        rows.get(i).map(|r| r.name.clone())
-    }
-
-    pub fn refresh_var_options(&mut self) -> Result<()> {
+    fn refresh_defs(&mut self) -> Result<()> {
         self.custom_var_defs = db::load_custom_var_defs(&self.conn)?;
-        let mut opts = builtin_var_options();
+        let mut defs = builtin_defs();
         for d in &self.custom_var_defs {
-            let opt = VarTypeOption::from_def(d);
-            // One option per var name: a custom def shadows a builtin of the
-            // same name instead of producing a duplicate Vars row.
-            if let Some(existing) = opts.iter_mut().find(|o| o.name == opt.name) {
-                *existing = opt;
-            } else {
-                opts.push(opt);
+            match defs.iter_mut().find(|o| o.name == d.name) {
+                Some(existing) => *existing = d.clone(),
+                None => defs.push(d.clone()),
             }
         }
-        self.var_options = opts;
+        self.var_defs = defs;
         Ok(())
     }
 
-    /// Save `def` as a custom var def and keep it selected in the Vars view.
-    pub fn define_var(&mut self, def: &CustomVarDef) -> Result<()> {
-        db::save_custom_var_def(&self.conn, def)?;
-        self.refresh_var_options()?;
-        let rows = crate::tui::select::compute_var_rows(self);
-        if let Some(i) = rows.iter().position(|r| r.name == def.name) {
-            self.vars_list_state.select(Some(i));
-        }
-        Ok(())
+    pub fn is_builtin(name: &str) -> bool {
+        builtin_defs().iter().any(|d| d.name == name)
     }
 
-    /// Save the catalog definition of `var` once the active profile uses it,
-    /// if it is known but not defined yet.
-    pub fn define_known_var(&mut self, var: &str) -> Result<()> {
-        if self.var_options.iter().any(|o| o.name == var) {
-            return Ok(());
+    pub fn origin(name: &str) -> &'static str {
+        if AppState::is_builtin(name) {
+            return "builtin";
         }
-        let used = self.profiles[self.active_profile_index]
-            .entries
+        "yours"
+    }
+
+    /// The definition bath uses for `name`: builtin or yours, then the catalog.
+    pub fn resolve(&self, name: &str) -> Option<CustomVarDef> {
+        if let Some(d) = self.var_defs.iter().find(|d| d.name == name) {
+            return Some(d.clone());
+        }
+        self.catalog.lookup(name).map(|m| m.def)
+    }
+
+    pub fn active_profile(&self) -> &EnvProfile {
+        &self.profiles[self.active_profile_index]
+    }
+
+    pub fn env_title(&self) -> String {
+        format!("{}.env", self.active_profile().name)
+    }
+
+    pub fn load_env(&mut self) {
+        let lines = envfile::format(&self.active_profile().entries, |n| self.resolve(n));
+        self.env.reset(lines);
+        self.completion = None;
+    }
+
+    pub fn load_library(&mut self) {
+        self.library.reset(listfiles::format_library(&self.items));
+    }
+
+    pub fn load_defs(&mut self) {
+        self.defs
+            .reset(listfiles::format_defs(&self.custom_var_defs));
+    }
+
+    pub fn parse_env(&self) -> Parsed {
+        envfile::parse(self.env.lines(), |n| self.resolve(n))
+    }
+
+    pub fn buffer(&self, tab: Tab) -> Option<&TextBuffer> {
+        match tab {
+            Tab::Env => Some(&self.env),
+            Tab::Library => Some(&self.library),
+            Tab::Defs => Some(&self.defs),
+            _ => None,
+        }
+    }
+
+    pub fn buffer_mut(&mut self, tab: Tab) -> Option<&mut TextBuffer> {
+        match tab {
+            Tab::Env => Some(&mut self.env),
+            Tab::Library => Some(&mut self.library),
+            Tab::Defs => Some(&mut self.defs),
+            _ => None,
+        }
+    }
+
+    pub fn modified_tabs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.env.is_modified() {
+            out.push(self.env_title());
+        }
+        if self.library.is_modified() {
+            out.push("library".to_string());
+        }
+        if self.defs.is_modified() {
+            out.push("defs".to_string());
+        }
+        out
+    }
+
+    pub fn revert(&mut self, tab: Tab) {
+        match tab {
+            Tab::Env => self.load_env(),
+            Tab::Library => self.load_library(),
+            Tab::Defs => self.load_defs(),
+            _ => {}
+        }
+    }
+
+    pub fn save(&mut self, tab: Tab) -> Result<SaveOutcome> {
+        match tab {
+            Tab::Env => self.save_env(),
+            Tab::Library => self.save_library(),
+            Tab::Defs => self.save_defs(),
+            _ => Ok(SaveOutcome::Unchanged),
+        }
+    }
+
+    pub fn save_env(&mut self) -> Result<SaveOutcome> {
+        if !self.env.is_modified() {
+            return Ok(SaveOutcome::Unchanged);
+        }
+        let parsed = self.parse_env();
+        if let Some(d) = parsed
+            .diagnostics
             .iter()
-            .any(|e| e.var_name() == var);
-        if !used {
-            return Ok(());
-        }
-        let Some(m) = self.catalog.lookup(var) else {
-            return Ok(());
-        };
-        self.define_var(&m.def)
-    }
-
-    // CRUD for environment variables (active profile)
-    pub fn add_env_var(&mut self, entry: Entry) -> Result<()> {
-        let profile = &mut self.profiles[self.active_profile_index];
-        profile.entries.push(entry);
-        db::save_profile(&self.conn, profile)?;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn delete_env_var(&mut self, index: usize) -> Result<()> {
-        let profile = &mut self.profiles[self.active_profile_index];
-        if index < profile.entries.len() {
-            profile.entries.remove(index);
-            db::save_profile(&self.conn, profile)?;
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn update_env_var(&mut self, index: usize, entry: Entry) -> Result<()> {
-        let profile = &mut self.profiles[self.active_profile_index];
-        if index < profile.entries.len() {
-            profile.entries[index] = entry;
-            db::save_profile(&self.conn, profile)?;
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn move_env_var_up(&mut self, index: usize) -> Result<()> {
-        let profile = &mut self.profiles[self.active_profile_index];
-        if index == 0 || index >= profile.entries.len() {
-            return Ok(());
-        }
-        profile.entries.swap(index - 1, index);
-        db::save_profile(&self.conn, profile)?;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn move_env_var_down(&mut self, index: usize) -> Result<()> {
-        let profile = &mut self.profiles[self.active_profile_index];
-        if profile.entries.is_empty() || index >= profile.entries.len().saturating_sub(1) {
-            return Ok(());
-        }
-        profile.entries.swap(index, index + 1);
-        db::save_profile(&self.conn, profile)?;
-        Ok(())
-    }
-
-    /// Pick up the `part_index`-th part of `var` in the active profile for a
-    /// deferred move. Nothing is removed or persisted until placement, so a
-    /// cancelled hold (Esc, quit, profile switch) can never lose data.
-    pub fn hold_part(&mut self, var: &str, part_index: usize) -> bool {
-        let profile = &self.profiles[self.active_profile_index];
-        let entry = profile
-            .entries
-            .iter()
-            .filter(|e| e.var_name().as_ref() == var)
-            .nth(part_index)
-            .cloned();
-        if let Some(entry) = entry {
-            self.holding = Some(Holding::Part {
-                profile: profile.name.clone(),
-                var: var.to_string(),
-                from: part_index,
-                entry,
-            });
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Place the currently held part into `target_var` of the active profile,
-    /// removing it from its recorded origin (profile + var) as one atomic
-    /// operation. `insert_at` is the index within the target var's parts as
-    /// currently displayed (the held part is still visible at its origin).
-    pub fn place_held_part(
-        &mut self,
-        target_var: &str,
-        insert_at: usize,
-    ) -> Result<PlacePartOutcome> {
-        let Some(Holding::Part {
-            profile: origin_profile,
-            var: origin_var,
-            from,
-            entry,
-        }) = self.holding.clone()
-        else {
-            return Ok(PlacePartOutcome::NotHolding);
-        };
-
-        let Some(origin_idx) = self.profiles.iter().position(|p| p.name == origin_profile) else {
-            self.holding = None;
-            return Ok(PlacePartOutcome::OriginGone);
-        };
-
-        // Re-locate the held entry: prefer the recorded position, fall back to
-        // the first equal entry if the var was edited while holding.
-        let var_positions: Vec<usize> = self.profiles[origin_idx]
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.var_name().as_ref() == origin_var)
-            .map(|(i, _)| i)
-            .collect();
-        let entries = &self.profiles[origin_idx].entries;
-        let held_pos = var_positions
-            .get(from)
-            .filter(|&&i| entries[i] == entry)
-            .map(|_| from)
-            .or_else(|| var_positions.iter().position(|&i| entries[i] == entry));
-        let Some(held_pos) = held_pos else {
-            self.holding = None;
-            return Ok(PlacePartOutcome::OriginGone);
-        };
-        let held_global = var_positions[held_pos];
-
-        // Reinsert the original entry verbatim when it stays under the same
-        // var name: rebuilding it from a display string would wipe metadata
-        // like PathEntry.program/.version. Convert only across vars.
-        let new_entry = if entry.var_name().as_ref() == target_var {
-            entry.clone()
-        } else {
-            let value = crate::tui::select::preview_value(&entry);
-            match crate::tui::select::make_part_entry(self, target_var, value) {
-                Some(e) => e,
-                None => return Ok(PlacePartOutcome::CannotConvert),
-            }
-        };
-
-        // Atomic move: mutate memory fully (remove + insert), then persist.
-        self.profiles[origin_idx].entries.remove(held_global);
-
-        // When target and origin are the same list, indices past the held
-        // part shifted down by one after the removal.
-        let same_list = origin_idx == self.active_profile_index && origin_var == target_var;
-        let mut insert_at = insert_at;
-        if same_list && held_pos < insert_at {
-            insert_at -= 1;
-        }
-
+            .find(|d| d.severity == envfile::Severity::Error)
         {
-            let profile = &mut self.profiles[self.active_profile_index];
-            let target_positions: Vec<usize> = profile
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.var_name().as_ref() == target_var)
-                .map(|(i, _)| i)
-                .collect();
-            let global_at = if target_positions.is_empty() {
-                // Var did not exist yet: append at the end, like replace_var_parts.
-                profile.entries.len()
-            } else if insert_at < target_positions.len() {
-                target_positions[insert_at]
-            } else {
-                target_positions.last().unwrap() + 1
-            };
-            profile.entries.insert(global_at, new_entry);
+            return Ok(SaveOutcome::Invalid {
+                line: d.line,
+                message: d.message.clone(),
+            });
         }
-
-        self.holding = None;
-        db::save_profile(&self.conn, &self.profiles[self.active_profile_index])?;
-        if origin_idx != self.active_profile_index {
-            db::save_profile(&self.conn, &self.profiles[origin_idx])?;
-        }
-        Ok(PlacePartOutcome::Moved)
-    }
-
-    pub fn replace_var_parts(&mut self, var_name: &str, new_parts: Vec<Entry>) -> Result<()> {
-        let profile = &mut self.profiles[self.active_profile_index];
-
-        let mut idxs: Vec<usize> = profile
-            .entries
+        let new_defs: Vec<CustomVarDef> = parsed
+            .vars
             .iter()
-            .enumerate()
-            .filter_map(|(i, e)| {
-                if e.var_name().as_ref() == var_name {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
+            .filter(|v| v.spec || !self.var_defs.iter().any(|d| d.name == v.name))
+            .filter(|v| v.spec || self.catalog.lookup(&v.name).is_some())
+            .filter(|v| !AppState::is_builtin(&v.name))
+            .map(|v| v.def.clone())
             .collect();
-        if idxs.is_empty() {
-            // If the var did not exist yet, append parts at the end.
-            profile.entries.extend(new_parts);
-            db::save_profile(&self.conn, profile)?;
-            return Ok(());
+        for def in &new_defs {
+            db::save_custom_var_def(&self.conn, def)?;
         }
-
-        let insert_at = *idxs.iter().min().unwrap_or(&0);
-        idxs.sort_unstable();
-        for i in idxs.into_iter().rev() {
-            profile.entries.remove(i);
-        }
-        for (offset, e) in new_parts.into_iter().enumerate() {
-            profile.entries.insert(insert_at + offset, e);
-        }
-
+        self.refresh_defs()?;
+        let entries = envfile::build_entries(&parsed.vars, &self.active_profile().entries);
+        let profile = &mut self.profiles[self.active_profile_index];
+        profile.entries = entries;
         db::save_profile(&self.conn, profile)?;
-        Ok(())
+        let name = profile.name.clone();
+        self.load_env();
+        if !self.defs.is_modified() {
+            self.load_defs();
+        }
+        Ok(SaveOutcome::Saved(format!(
+            "saved {name}: {} vars",
+            parsed.vars.len()
+        )))
     }
 
-    // CRUD for profiles
+    pub fn save_library(&mut self) -> Result<SaveOutcome> {
+        if !self.library.is_modified() {
+            return Ok(SaveOutcome::Unchanged);
+        }
+        let (lines, diags) = listfiles::parse_library(self.library.lines());
+        if let Some(d) = diags.first() {
+            return Ok(SaveOutcome::Invalid {
+                line: d.line,
+                message: d.message.clone(),
+            });
+        }
+        let mut items = listfiles::build_items(&lines, &self.items);
+        let kept: Vec<i64> = items.iter().filter_map(|i| i.id).collect();
+        for old in &self.items {
+            let Some(id) = old.id else { continue };
+            if !kept.contains(&id) {
+                db::delete_item(&self.conn, id)?;
+            }
+        }
+        for item in &mut items {
+            db::save_item(&self.conn, item)?;
+        }
+        self.items = db::load_items(&self.conn)?;
+        self.load_library();
+        Ok(SaveOutcome::Saved(format!(
+            "saved library: {} values",
+            self.items.len()
+        )))
+    }
+
+    /// The first profile that stores a value for `name`.
+    pub fn profile_using(&self, name: &str) -> Option<&str> {
+        self.profiles
+            .iter()
+            .find(|p| p.entries.iter().any(|e| e.var_name() == name))
+            .map(|p| p.name.as_str())
+    }
+
+    pub fn save_defs(&mut self) -> Result<SaveOutcome> {
+        if !self.defs.is_modified() {
+            return Ok(SaveOutcome::Unchanged);
+        }
+        let (defs, diags) = listfiles::parse_defs(self.defs.lines(), AppState::is_builtin);
+        if let Some(d) = diags.first() {
+            return Ok(SaveOutcome::Invalid {
+                line: d.line,
+                message: d.message.clone(),
+            });
+        }
+        let removed: Vec<String> = self
+            .custom_var_defs
+            .iter()
+            .filter(|old| !defs.iter().any(|d| d.name == old.name))
+            .map(|d| d.name.clone())
+            .collect();
+        if let Some((name, profile)) = removed
+            .iter()
+            .find_map(|n| self.profile_using(n).map(|p| (n.clone(), p.to_string())))
+        {
+            return Ok(SaveOutcome::Blocked(format!(
+                "{name} is still used in profile {profile}; remove it there first"
+            )));
+        }
+        for name in &removed {
+            db::delete_custom_var_def(&self.conn, name)?;
+        }
+        for def in &defs {
+            db::save_custom_var_def(&self.conn, def)?;
+        }
+        self.refresh_defs()?;
+        self.load_defs();
+        if !self.env.is_modified() {
+            self.load_env();
+        }
+        Ok(SaveOutcome::Saved(format!(
+            "saved defs: {} yours",
+            defs.len()
+        )))
+    }
+
+    pub fn use_profile(&mut self, index: usize) {
+        if index >= self.profiles.len() {
+            return;
+        }
+        self.active_profile_index = index;
+        self.load_env();
+    }
+
+    /// Indices of profiles shown in the profiles tab (filtered).
+    pub fn visible_profiles(&self) -> Vec<usize> {
+        let q = self.profiles_filter.to_lowercase();
+        (0..self.profiles.len())
+            .filter(|i| self.profiles[*i].name.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    pub fn selected_profile(&self) -> Option<usize> {
+        let visible = self.visible_profiles();
+        let i = self.profile_list.selected().unwrap_or(0);
+        visible.get(i.min(visible.len().saturating_sub(1))).copied()
+    }
 
     /// Add a profile. Returns Ok(false) without touching the DB when the name
-    /// is blank or already taken (INSERT OR REPLACE would otherwise silently
-    /// wipe the existing profile's entries).
+    /// is blank or already taken.
     pub fn add_profile(&mut self, profile: EnvProfile) -> Result<bool> {
         if profile.name.trim().is_empty() {
             return Ok(false);
@@ -646,47 +498,48 @@ impl AppState {
         Ok(true)
     }
 
+    pub fn duplicate_profile(&mut self, index: usize, name: &str) -> Result<bool> {
+        let Some(source) = self.profiles.get(index) else {
+            return Ok(false);
+        };
+        let copy = EnvProfile {
+            name: name.trim().to_string(),
+            entries: source.entries.clone(),
+        };
+        self.add_profile(copy)
+    }
+
     /// Delete the profile at `index`. Returns Ok(false) when nothing was
     /// deleted (last remaining profile, or index out of range).
     pub fn delete_profile(&mut self, index: usize) -> Result<bool> {
-        if self.profiles.len() <= 1 {
-            // Keep at least one profile to avoid later panics from empty state.
+        if self.profiles.len() <= 1 || index >= self.profiles.len() {
             return Ok(false);
         }
-        if index >= self.profiles.len() {
-            return Ok(false);
-        }
+        let active = self.active_profile_index;
         let profile = self.profiles.remove(index);
         db::delete_profile(&self.conn, &profile.name)?;
-        if index < self.active_profile_index {
-            // Everything above the removed profile shifted down by one.
-            self.active_profile_index -= 1;
-        } else if self.active_profile_index >= self.profiles.len() {
-            // Active profile was removed at the end: land on the new last one.
-            self.active_profile_index = self.profiles.len() - 1;
+        self.active_profile_index = match (index < active, active >= self.profiles.len()) {
+            (true, _) => active - 1,
+            (false, true) => self.profiles.len() - 1,
+            (false, false) => active,
+        };
+        if index == active {
+            self.load_env();
         }
-        // Otherwise the same index now points at the removed profile's next
-        // neighbour (or an unrelated profile below it), which is what we want.
         Ok(true)
     }
 
-    /// Rename the profile at `index`. Returns [`RenameOutcome::Rejected`]
-    /// without touching the DB when the new name is blank or already taken by
-    /// another profile, and [`RenameOutcome::Unchanged`] when the new name is
-    /// the profile's current name (a no-op, not a rename).
+    /// Rename the profile at `index`, rejecting blank and taken names.
     pub fn update_profile(&mut self, index: usize, new_name: String) -> Result<RenameOutcome> {
-        if index >= self.profiles.len() {
+        if index >= self.profiles.len() || new_name.trim().is_empty() {
             return Ok(RenameOutcome::Rejected);
         }
-        if new_name.trim().is_empty() {
-            return Ok(RenameOutcome::Rejected);
-        }
-        if self
+        let taken = self
             .profiles
             .iter()
             .enumerate()
-            .any(|(i, p)| i != index && p.name == new_name)
-        {
+            .any(|(i, p)| i != index && p.name == new_name);
+        if taken {
             return Ok(RenameOutcome::Rejected);
         }
         let old_name = self.profiles[index].name.clone();
@@ -697,55 +550,260 @@ impl AppState {
         self.profiles[index].name = new_name;
         Ok(RenameOutcome::Renamed)
     }
+
+    pub fn export_text(&self) -> String {
+        generate_full_export(self.active_profile(), self.export_mode)
+    }
+
+    /// Export lines removed and added by the unsaved env buffer, when it parses.
+    pub fn export_diff(&self) -> Option<(Vec<String>, Vec<String>)> {
+        if !self.env.is_modified() {
+            return None;
+        }
+        let parsed = self.parse_env();
+        if parsed.has_errors() {
+            return None;
+        }
+        let draft = EnvProfile {
+            name: self.active_profile().name.clone(),
+            entries: envfile::build_entries(&parsed.vars, &self.active_profile().entries),
+        };
+        let before = self.export_text();
+        let after = generate_full_export(&draft, self.export_mode);
+        let before: Vec<String> = before.lines().map(str::to_string).collect();
+        let after: Vec<String> = after.lines().map(str::to_string).collect();
+        let removed = before
+            .iter()
+            .filter(|l| !after.contains(l))
+            .cloned()
+            .collect();
+        let added = after
+            .iter()
+            .filter(|l| !before.contains(l))
+            .cloned()
+            .collect();
+        Some((removed, added))
+    }
+
+    pub fn cycle_export_mode(&mut self) {
+        self.export_mode = match self.export_mode {
+            OperationMode::Prepend => OperationMode::Append,
+            OperationMode::Append => OperationMode::Replace,
+            OperationMode::Replace => OperationMode::Prepend,
+        };
+    }
+
+    /// Recompute name completion for the cursor in the env or defs buffer.
+    pub fn update_completion(&mut self) {
+        self.completion = None;
+        let Some(buf) = self.buffer(self.tab) else {
+            return;
+        };
+        if self.tab == Tab::Library {
+            return;
+        }
+        let word = buf.before_cursor();
+        let after = &buf.current_line()[word.len()..];
+        let at_name = !word.is_empty()
+            && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && after.trim().is_empty();
+        if !at_name {
+            return;
+        }
+        let items = self.suggestions(word);
+        if items.is_empty() {
+            return;
+        }
+        self.completion = Some(Completion { items, selected: 0 });
+    }
+
+    pub fn suggestions(&self, word: &str) -> Vec<Suggestion> {
+        let q = word.to_lowercase();
+        let mut out: Vec<Suggestion> = self
+            .var_defs
+            .iter()
+            .filter(|d| d.name.to_lowercase().starts_with(&q) && d.name != word)
+            .map(|d| Suggestion {
+                name: d.name.clone(),
+                label: describe(d, AppState::origin(&d.name)),
+                def: d.clone(),
+            })
+            .collect();
+        let known = self
+            .catalog
+            .complete(word)
+            .into_iter()
+            .filter(|v| v.name.to_lowercase().starts_with(&q) && v.name != word)
+            .filter(|v| !out.iter().any(|s| s.name == v.name))
+            .map(|v| {
+                let def = CustomVarDef {
+                    name: v.name.clone(),
+                    kind: v.kind.clone(),
+                    separator: v.separator.clone(),
+                };
+                Suggestion {
+                    name: v.name.clone(),
+                    label: describe(&def, &v.group),
+                    def,
+                }
+            })
+            .collect::<Vec<_>>();
+        out.extend(known);
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.truncate(MAX_SUGGESTIONS);
+        out
+    }
+
+    pub fn accept_completion(&mut self) {
+        let Some(c) = self.completion.take() else {
+            return;
+        };
+        let Some(s) = c.items.get(c.selected) else {
+            return;
+        };
+        let text = match self.tab {
+            Tab::Defs => listfiles::format_defs(std::slice::from_ref(&s.def))
+                .pop()
+                .unwrap_or_else(|| s.name.clone()),
+            _ => format!("{} = ", s.name),
+        };
+        let Some(buf) = self.buffer_mut(self.tab) else {
+            return;
+        };
+        buf.replace_before_cursor(0, &text);
+    }
+
+    /// Indent for a new line after the cursor line in the env buffer: list
+    /// vars continue at their value column.
+    pub fn env_indent(&self) -> usize {
+        let Some(head) = self.env_head() else {
+            return 0;
+        };
+        let head_line = &self.env.lines()[head];
+        let envfile::LineKind::Var { name_end, spec, .. } = envfile::classify(head_line) else {
+            return 0;
+        };
+        let kind = match spec {
+            Some((start, end)) => envfile::parse_spec(&head_line[start..end])
+                .ok()
+                .map(|(kind, _)| kind),
+            None => self.resolve(&head_line[..name_end]).map(|d| d.kind),
+        };
+        if kind != Some(VarKind::List) {
+            return 0;
+        }
+        let line = self.env.current_line();
+        match envfile::classify(line) {
+            envfile::LineKind::Continuation { indent } => line[..indent].chars().count(),
+            envfile::LineKind::Var {
+                equals: Some(eq), ..
+            } => {
+                let rest = &line[eq + 1..];
+                let pad = rest.len() - rest.trim_start().len();
+                line[..eq + 1 + pad].chars().count() + usize::from(pad == 0)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Library values matching the picker filter.
+    pub fn picker_items(&self, filter: &str) -> Vec<&CatalogItem> {
+        let q = filter.to_lowercase();
+        self.items
+            .iter()
+            .filter(|i| {
+                i.value.to_lowercase().contains(&q)
+                    || i.tags.iter().any(|t| t.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    /// Profiles and vars that use `value`, e.g. `work (PATH)`.
+    pub fn value_users(&self, value: &str) -> Vec<String> {
+        self.profiles
+            .iter()
+            .flat_map(|p| {
+                envfile::group_entries(&p.entries)
+                    .into_iter()
+                    .filter(|(_, list)| list.iter().any(|e| envfile::entry_value(e) == value))
+                    .map(|(var, _)| format!("{} ({var})", p.name))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Row of the var line that the cursor line belongs to.
+    fn env_head(&self) -> Option<usize> {
+        let lines = self.env.lines();
+        (0..=self.env.row).rev().find(|i| {
+            !matches!(
+                envfile::classify(&lines[*i]),
+                envfile::LineKind::Continuation { .. }
+            )
+        })
+    }
+
+    /// The var whose line or continuation lines hold the cursor.
+    pub fn env_var_at_cursor(&self) -> Option<String> {
+        let line = &self.env.lines()[self.env_head()?];
+        match envfile::classify(line) {
+            envfile::LineKind::Var { name_end, .. } => Some(line[..name_end].to_string()),
+            _ => None,
+        }
+    }
+
+    /// Remove `var` and its continuation lines from the env buffer.
+    pub fn remove_env_var(&mut self, var: &str) -> bool {
+        let parsed = self.parse_env();
+        let Some(pos) = parsed.vars.iter().position(|v| v.name == var) else {
+            return false;
+        };
+        let start = parsed.vars[pos].line;
+        let lines = self.env.lines();
+        let end = (start + 1..lines.len())
+            .find(|i| {
+                !matches!(
+                    envfile::classify(&lines[*i]),
+                    envfile::LineKind::Continuation { .. }
+                )
+            })
+            .unwrap_or(lines.len());
+        self.env.delete_lines(start, end);
+        true
+    }
+}
+
+fn describe(def: &CustomVarDef, origin: &str) -> String {
+    let kind = match def.kind {
+        VarKind::Scalar => "value".to_string(),
+        VarKind::List => format!("list {}", envfile::quote(&def.separator)),
+    };
+    format!("{kind:<10} {origin}")
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    use crate::db;
+    use crate::config::Entry;
 
-    fn test_app(names: &[&str]) -> AppState {
+    pub fn test_app(names: &[&str]) -> AppState {
         let conn = Connection::open_in_memory().unwrap();
         db::initialize_db(&conn).unwrap();
-
-        let mut profiles = Vec::new();
         for name in names {
-            let p = EnvProfile::new(name);
-            db::save_profile(&conn, &p).unwrap();
-            profiles.push(p);
+            db::save_profile(&conn, &EnvProfile::new(name)).unwrap();
         }
-
-        AppState {
-            conn,
-            profiles,
-            active_profile_index: 0,
-            profile_list_state: ListState::default(),
-            custom_var_defs: Vec::new(),
-            var_options: builtin_var_options(),
-            catalog: Catalog::builtin(),
-            active_view: View::Vars,
-            input_mode: InputMode::Normal,
-            theme_preset: crate::tui::theme::default_preset().to_string(),
-            theme: crate::tui::theme::resolve_theme(crate::tui::theme::default_preset(), None)
-                .unwrap(),
-            config: BathConfig::default(),
-            vars_list_state: ListState::default(),
-            defs_list_state: ListState::default(),
-            parts_list_state: ListState::default(),
-            items_list_state: ListState::default(),
-            profiles_filter: String::new(),
-            vars_filter: String::new(),
-            defs_filter: String::new(),
-            parts_filter: String::new(),
-            items_filter: String::new(),
-            command_input: String::new(),
-            command_suggestions: Vec::new(),
-            command_selected: 0,
-            search_target: View::Vars,
-            status: String::new(),
-            holding: None,
-            items: Vec::new(),
+        let mut app = AppState::open(conn, BathConfig::default(), Catalog::builtin()).unwrap();
+        if names.is_empty() {
+            let p = app.profiles.remove(0);
+            db::delete_profile(&app.conn, &p.name).unwrap();
         }
+        app.profiles.sort_by_key(|p| {
+            names
+                .iter()
+                .position(|n| *n == p.name)
+                .unwrap_or(usize::MAX)
+        });
+        app
     }
 
     fn profile_count(app: &AppState) -> i64 {
@@ -754,41 +812,197 @@ mod tests {
             .unwrap()
     }
 
+    fn type_text(app: &mut AppState, text: &str) {
+        app.env.insert_str(text);
+    }
+
+    #[test]
+    fn env_save_stores_entries_and_catalog_defs() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        type_text(
+            &mut app,
+            "PATH = /a:/b\nGOPATH = /go\nPGHOST = localhost\nX [list ','] = a,b",
+        );
+        assert!(matches!(app.save_env()?, SaveOutcome::Saved(_)));
+        let saved = db::load_profile(&app.conn, "work")?;
+        assert_eq!(saved.entries.len(), 6);
+        let defs = db::load_custom_var_defs(&app.conn)?;
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["GOPATH", "PGHOST", "X"]);
+        assert!(!app.env.lines().iter().any(|l| l.contains('[')));
+        assert!(!app.env.is_modified());
+        Ok(())
+    }
+
+    #[test]
+    fn env_save_with_error_reports_line_and_keeps_db() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        type_text(&mut app, "PATH = /a\nPGP");
+        let out = app.save_env()?;
+        assert!(matches!(out, SaveOutcome::Invalid { line: 1, .. }));
+        assert!(db::load_profile(&app.conn, "work")?.entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn library_save_adds_and_deletes_items() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.library.insert_str("/opt/llvm/bin  # llvm\n-g");
+        app.save_library()?;
+        assert_eq!(app.items.len(), 2);
+        app.library.goto(1);
+        app.library.delete_line();
+        app.save_library()?;
+        let items = db::load_items(&app.conn)?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].tags, vec!["llvm".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn defs_save_blocks_deleting_a_def_in_use() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.defs.insert_str("ACME  list  ','");
+        app.save_defs()?;
+        app.env.insert_str("ACME = a,b");
+        app.save_env()?;
+        app.defs.goto(0);
+        app.defs.delete_line();
+        let out = app.save_defs()?;
+        assert!(matches!(out, SaveOutcome::Blocked(m) if m.contains("work")));
+        assert_eq!(db::load_custom_var_defs(&app.conn)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn defs_save_rejects_builtin_names() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.defs.insert_str("PATH  list  ':'");
+        assert!(matches!(
+            app.save_defs()?,
+            SaveOutcome::Invalid { line: 0, .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn completion_offers_catalog_names_at_line_start_only() {
+        let mut app = test_app(&["work"]);
+        app.env.insert_str("PGHO");
+        app.update_completion();
+        let names: Vec<String> = app
+            .completion
+            .as_ref()
+            .map(|c| c.items.iter().map(|s| s.name.clone()).collect())
+            .unwrap_or_default();
+        assert!(names.contains(&"PGHOST".to_string()));
+        app.accept_completion();
+        assert_eq!(app.env.current_line(), "PGHOST = ");
+        app.env.insert_str("PG");
+        app.update_completion();
+        assert!(app.completion.is_none());
+    }
+
+    #[test]
+    fn env_indent_continues_lists_only() {
+        let mut app = test_app(&["work"]);
+        app.env.insert_str("PATH = /a");
+        assert_eq!(app.env_indent(), 7);
+        app.env.newline(7);
+        app.env.insert_str("/b");
+        assert_eq!(app.env_indent(), 7);
+        app.env.newline(0);
+        app.env.insert_str("PGHOST = x");
+        assert_eq!(app.env_indent(), 0);
+    }
+
+    #[test]
+    fn env_indent_handles_empty_and_multibyte_values() {
+        let mut app = test_app(&["work"]);
+        app.env.insert_str("PATH = /a\nLDFLAGS =");
+        assert_eq!(app.env_indent(), 10);
+        app.env.insert_str("\nCC =");
+        assert_eq!(app.env_indent(), 0);
+        app.env.insert_str("\nPATH=ö");
+        assert_eq!(app.env_indent(), 6);
+        app.env.insert_str("\nNEW [list ','] =");
+        assert_eq!(app.env_indent(), 17);
+    }
+
+    #[test]
+    fn remove_env_var_drops_continuations() {
+        let mut app = test_app(&["work"]);
+        app.env.insert_str("PATH = /a\n  /b\nCC = clang");
+        assert!(app.remove_env_var("PATH"));
+        assert_eq!(app.env.lines(), &["CC = clang"]);
+        assert!(!app.remove_env_var("NOPE"));
+    }
+
+    #[test]
+    fn export_diff_shows_unsaved_changes() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.env.insert_str("CC = clang");
+        app.save_env()?;
+        app.env.goto(0);
+        app.env.end();
+        app.env.insert_str("-18");
+        let (removed, added) = app.export_diff().unwrap_or_default();
+        assert_eq!(
+            removed,
+            vec!["export CC=\"clang${CC:+ }${CC}\";".to_string()]
+        );
+        assert_eq!(
+            added,
+            vec!["export CC=\"clang-18${CC:+ }${CC}\";".to_string()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_profile_copies_entries() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.profiles[0].entries.push(Entry::CC("clang".into()));
+        db::save_profile(&app.conn, &app.profiles[0])?;
+        assert!(app.duplicate_profile(0, "work-copy")?);
+        assert!(!app.duplicate_profile(0, "work-copy")?);
+        assert_eq!(db::load_profile(&app.conn, "work-copy")?.entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn use_profile_reloads_env_buffer() -> Result<()> {
+        let mut app = test_app(&["a", "b"]);
+        app.profiles[1].entries.push(Entry::CC("clang".into()));
+        app.use_profile(1);
+        assert_eq!(app.env_title(), "b.env");
+        assert!(app.env.lines()[0].starts_with("CC"));
+        Ok(())
+    }
+
     #[test]
     fn set_theme_preset_rejects_unknown_preset_without_staging_config() -> Result<()> {
         let mut app = test_app(&["default"]);
         let before = app.theme_preset.clone();
-
         let applied = app.set_theme_preset("doesnotexist", false)?;
-
-        assert!(!applied, "unknown preset must be reported as not applied");
-        assert_eq!(
-            app.theme_preset, before,
-            "unknown preset must not be applied"
-        );
-        assert!(
-            app.config
-                .theme
-                .as_ref()
-                .and_then(|t| t.preset.as_deref())
-                .is_none(),
-            "unknown preset must not be staged into the config that gets persisted"
-        );
+        assert!(!applied);
+        assert_eq!(app.theme_preset, before);
+        assert!(app
+            .config
+            .theme
+            .as_ref()
+            .and_then(|t| t.preset.as_deref())
+            .is_none());
         Ok(())
     }
 
     #[test]
     fn set_theme_preset_applies_known_preset_and_stages_config() -> Result<()> {
         let mut app = test_app(&["default"]);
-
-        let applied = app.set_theme_preset("nord", false)?;
-
-        assert!(applied);
+        assert!(app.set_theme_preset("nord", false)?);
         assert_eq!(app.theme_preset, "nord");
         assert_eq!(
             app.config.theme.as_ref().and_then(|t| t.preset.as_deref()),
-            Some("nord"),
-            "known preset must be staged into the config"
+            Some("nord")
         );
         Ok(())
     }
@@ -797,27 +1011,12 @@ mod tests {
     fn add_profile_with_duplicate_name_is_rejected_and_preserves_db() -> Result<()> {
         let mut app = test_app(&[]);
         let mut work = EnvProfile::new("work");
-        work.entries
-            .push(crate::config::Entry::CFlag("-O2".to_string()));
+        work.entries.push(Entry::CFlag("-O2".to_string()));
         db::save_profile(&app.conn, &work)?;
         app.profiles.push(work);
-
-        // Adding a second, empty profile with the same name must be rejected
-        // before any DB write; otherwise INSERT OR REPLACE wipes the entries.
-        let added = app.add_profile(EnvProfile::new("work"))?;
-        assert!(!added, "add_profile must signal that nothing was added");
-
-        assert_eq!(
-            app.profiles.len(),
-            1,
-            "duplicate name must not create a second in-memory profile"
-        );
-        let loaded = db::load_profile(&app.conn, "work")?;
-        assert_eq!(
-            loaded.entries.len(),
-            1,
-            "existing profile entries must not be overwritten in the DB"
-        );
+        assert!(!app.add_profile(EnvProfile::new("work"))?);
+        assert_eq!(app.profiles.len(), 1);
+        assert_eq!(db::load_profile(&app.conn, "work")?.entries.len(), 1);
         assert_eq!(profile_count(&app), 1);
         Ok(())
     }
@@ -825,11 +1024,8 @@ mod tests {
     #[test]
     fn add_profile_rejects_blank_name() -> Result<()> {
         let mut app = test_app(&["default"]);
-
-        let added = app.add_profile(EnvProfile::new("   "))?;
-
-        assert!(!added, "add_profile must signal that nothing was added");
-        assert_eq!(app.profiles.len(), 1, "blank names must be rejected");
+        assert!(!app.add_profile(EnvProfile::new("   "))?);
+        assert_eq!(app.profiles.len(), 1);
         assert_eq!(profile_count(&app), 1);
         Ok(())
     }
@@ -837,15 +1033,10 @@ mod tests {
     #[test]
     fn delete_profile_below_active_shifts_active_index_down() -> Result<()> {
         let mut app = test_app(&["a", "b", "c"]);
-        app.active_profile_index = 1; // "b" is active
-
+        app.active_profile_index = 1;
         app.delete_profile(0)?;
-
         assert_eq!(app.profiles.len(), 2);
-        assert_eq!(
-            app.active_profile_index, 0,
-            "deleting below the active profile must shift the active index down"
-        );
+        assert_eq!(app.active_profile_index, 0);
         assert_eq!(app.profiles[app.active_profile_index].name, "b");
         Ok(())
     }
@@ -853,10 +1044,8 @@ mod tests {
     #[test]
     fn delete_profile_of_active_lands_on_next_profile() -> Result<()> {
         let mut app = test_app(&["a", "b", "c"]);
-        app.active_profile_index = 1; // "b" is active
-
+        app.active_profile_index = 1;
         app.delete_profile(1)?;
-
         assert_eq!(app.active_profile_index, 1);
         assert_eq!(app.profiles[app.active_profile_index].name, "c");
         Ok(())
@@ -865,10 +1054,8 @@ mod tests {
     #[test]
     fn delete_profile_of_active_at_end_clamps_to_last() -> Result<()> {
         let mut app = test_app(&["a", "b", "c"]);
-        app.active_profile_index = 2; // "c" is active
-
+        app.active_profile_index = 2;
         app.delete_profile(2)?;
-
         assert_eq!(app.active_profile_index, 1);
         assert_eq!(app.profiles[app.active_profile_index].name, "b");
         Ok(())
@@ -877,10 +1064,7 @@ mod tests {
     #[test]
     fn delete_profile_above_active_leaves_active_alone() -> Result<()> {
         let mut app = test_app(&["a", "b", "c"]);
-        app.active_profile_index = 0; // "a" is active
-
         app.delete_profile(2)?;
-
         assert_eq!(app.active_profile_index, 0);
         assert_eq!(app.profiles[app.active_profile_index].name, "a");
         Ok(())
@@ -889,22 +1073,11 @@ mod tests {
     #[test]
     fn update_profile_to_existing_name_is_rejected_without_error() -> Result<()> {
         let mut app = test_app(&["a", "b"]);
-
-        let res = app.update_profile(0, "b".to_string());
-        assert!(
-            res.is_ok(),
-            "renaming to an existing name must not surface an error: {res:?}"
-        );
         assert_eq!(
-            res?,
-            RenameOutcome::Rejected,
-            "update_profile must signal that nothing was renamed"
+            app.update_profile(0, "b".to_string())?,
+            RenameOutcome::Rejected
         );
-
-        assert_eq!(
-            app.profiles[0].name, "a",
-            "rejected rename must not change state"
-        );
+        assert_eq!(app.profiles[0].name, "a");
         assert_eq!(profile_count(&app), 2);
         assert!(db::load_profile(&app.conn, "a").is_ok());
         assert!(db::load_profile(&app.conn, "b").is_ok());
@@ -914,407 +1087,53 @@ mod tests {
     #[test]
     fn update_profile_same_name_is_not_reported_as_a_rename() -> Result<()> {
         let mut app = test_app(&["a", "b"]);
-
-        let res = app.update_profile(0, "a".to_string())?;
-
         assert_eq!(
-            res,
-            RenameOutcome::Unchanged,
-            "renaming a profile to its own unchanged name must not be reported as a rename"
+            app.update_profile(0, "a".to_string())?,
+            RenameOutcome::Unchanged
         );
-        assert_eq!(app.profiles[0].name, "a");
         assert_eq!(profile_count(&app), 2);
-        assert!(db::load_profile(&app.conn, "a").is_ok());
         Ok(())
     }
 
     #[test]
     fn update_profile_reports_a_real_rename_as_renamed() -> Result<()> {
         let mut app = test_app(&["a", "b"]);
-
-        let res = app.update_profile(0, "c".to_string())?;
-
-        assert_eq!(res, RenameOutcome::Renamed);
+        assert_eq!(
+            app.update_profile(0, "c".to_string())?,
+            RenameOutcome::Renamed
+        );
         assert_eq!(app.profiles[0].name, "c");
         assert!(db::load_profile(&app.conn, "c").is_ok());
-        assert!(
-            db::load_profile(&app.conn, "a").is_err(),
-            "the old name must be gone from the DB after a rename"
-        );
+        assert!(db::load_profile(&app.conn, "a").is_err());
         Ok(())
     }
 
     #[test]
     fn update_profile_rejects_blank_name() -> Result<()> {
         let mut app = test_app(&["a", "b"]);
-
-        let _ = app.update_profile(0, "   ".to_string());
-
-        assert_eq!(app.profiles[0].name, "a", "blank rename must be rejected");
-        assert!(db::load_profile(&app.conn, "a").is_ok());
+        assert_eq!(
+            app.update_profile(0, "   ".to_string())?,
+            RenameOutcome::Rejected
+        );
+        assert_eq!(app.profiles[0].name, "a");
         Ok(())
     }
 
     #[test]
     fn delete_profile_signals_whether_it_deleted() -> Result<()> {
         let mut app = test_app(&["a", "b"]);
-
-        assert!(app.delete_profile(1)?, "a real deletion must report true");
-        assert!(
-            !app.delete_profile(0)?,
-            "refusing to delete the last profile must report false"
-        );
-        assert!(
-            !app.delete_profile(5)?,
-            "an out-of-range index must report false"
-        );
-        Ok(())
-    }
-
-    use crate::config::PathEntry;
-
-    fn path_entry(path: &str, program: &str, version: &str) -> Entry {
-        Entry::Path(PathEntry {
-            path: path.to_string(),
-            program: program.to_string(),
-            version: version.to_string(),
-        })
-    }
-
-    fn path_values(app: &AppState, profile_idx: usize) -> Vec<String> {
-        app.profiles[profile_idx]
-            .entries
-            .iter()
-            .filter_map(|e| match e {
-                Entry::Path(pe) => Some(pe.path.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn hold_part_defers_removal_and_persists_nothing() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        app.add_env_var(path_entry("/opt/gcc/bin", "gcc", "13"))?;
-
-        assert!(app.hold_part("PATH", 0));
-
-        assert_eq!(app.profiles[0].entries.len(), 1, "part must stay in place");
-        assert_eq!(
-            db::load_profile(&app.conn, "default")?.entries.len(),
-            1,
-            "holding must not touch the DB"
-        );
-
-        // Cancelling the hold restores nothing because nothing was removed.
-        app.holding = None;
-        assert_eq!(app.profiles[0].entries.len(), 1);
-        assert_eq!(db::load_profile(&app.conn, "default")?.entries.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn place_held_part_keeps_entry_verbatim_within_same_var() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        app.add_env_var(path_entry("/opt/gcc/bin", "gcc", "13"))?;
-        app.add_env_var(path_entry("/a", "", ""))?;
-        app.add_env_var(path_entry("/b", "", ""))?;
-
-        assert!(app.hold_part("PATH", 0));
-        let outcome = app.place_held_part("PATH", 2)?;
-
-        assert_eq!(outcome, PlacePartOutcome::Moved);
-        assert_eq!(path_values(&app, 0), vec!["/a", "/opt/gcc/bin", "/b"]);
-        let moved = &db::load_profile(&app.conn, "default")?.entries[1];
-        assert_eq!(
-            *moved,
-            path_entry("/opt/gcc/bin", "gcc", "13"),
-            "the original entry (incl. program/version) must be reinserted verbatim"
-        );
-        assert!(app.holding.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn place_held_part_moves_across_profiles_using_recorded_origin() -> Result<()> {
-        let mut app = test_app(&["a", "b"]);
-        app.add_env_var(path_entry("/opt/gcc/bin", "gcc", "13"))?;
-
-        assert!(app.hold_part("PATH", 0));
-        // Simulate `:use b` while holding.
-        app.active_profile_index = 1;
-        let outcome = app.place_held_part("PATH", 0)?;
-
-        assert_eq!(outcome, PlacePartOutcome::Moved);
-        assert!(
-            app.profiles[0].entries.is_empty(),
-            "the part must be removed from its recorded origin profile"
-        );
-        assert_eq!(
-            app.profiles[1].entries,
-            vec![path_entry("/opt/gcc/bin", "gcc", "13")]
-        );
-        assert!(db::load_profile(&app.conn, "a")?.entries.is_empty());
-        assert_eq!(db::load_profile(&app.conn, "b")?.entries.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn place_held_part_reports_origin_gone_when_part_was_deleted() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        app.add_env_var(path_entry("/opt/gcc/bin", "gcc", "13"))?;
-        app.add_env_var(path_entry("/a", "", ""))?;
-
-        assert!(app.hold_part("PATH", 0));
-        // The held part is deleted while holding (e.g. via d).
-        app.replace_var_parts("PATH", vec![path_entry("/a", "", "")])?;
-        let outcome = app.place_held_part("PATH", 1)?;
-
-        assert_eq!(outcome, PlacePartOutcome::OriginGone);
-        assert!(app.holding.is_none(), "a stale hold must be cancelled");
-        assert_eq!(
-            path_values(&app, 0),
-            vec!["/a"],
-            "nothing may be resurrected from a stale hold"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn place_held_part_relocates_entry_after_reorder_while_holding() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        app.add_env_var(path_entry("/opt/gcc/bin", "gcc", "13"))?;
-        app.add_env_var(path_entry("/a", "", ""))?;
-        app.add_env_var(path_entry("/b", "", ""))?;
-
-        assert!(app.hold_part("PATH", 0));
-        // The list is reordered while holding: held entry drifts to index 2.
-        app.replace_var_parts(
-            "PATH",
-            vec![
-                path_entry("/a", "", ""),
-                path_entry("/b", "", ""),
-                path_entry("/opt/gcc/bin", "gcc", "13"),
-            ],
-        )?;
-        let outcome = app.place_held_part("PATH", 0)?;
-
-        assert_eq!(outcome, PlacePartOutcome::Moved);
-        assert_eq!(path_values(&app, 0), vec!["/opt/gcc/bin", "/a", "/b"]);
-        Ok(())
-    }
-
-    #[test]
-    fn place_held_part_converts_only_when_target_var_differs() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        app.add_env_var(path_entry("/opt/gcc/bin", "gcc", "13"))?;
-
-        assert!(app.hold_part("PATH", 0));
-        let outcome = app.place_held_part("CPATH", 0)?;
-
-        assert_eq!(outcome, PlacePartOutcome::Moved);
-        assert_eq!(
-            app.profiles[0].entries,
-            vec![Entry::CPath("/opt/gcc/bin".to_string())]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn selected_var_is_derived_from_highlighted_row() {
-        let mut app = test_app(&["default"]);
-        let rows = crate::tui::select::compute_var_rows(&app);
-
-        // Highlight follows the list state, filtered or not.
-        app.vars_list_state.select(Some(rows.len() - 1));
-        assert_eq!(
-            app.selected_var_name().as_deref(),
-            Some(rows.last().unwrap().name.as_str()),
-            "jumping the highlight must move the derived var with it"
-        );
-
-        // A live filter narrows the rows; the derived var must match the row
-        // the (clamped) highlight lands on, exactly like the render pass.
-        app.vars_filter = "cpath".to_string();
-        let filtered = crate::tui::select::compute_var_rows(&app);
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(
-            app.selected_var_name().as_deref(),
-            Some(filtered[0].name.as_str()),
-            "filtering must move the derived var to the highlighted row"
-        );
-
-        // A filter matching nothing leaves no highlighted row.
-        app.vars_filter = "no-such-var".to_string();
-        assert_eq!(app.selected_var_name(), None);
-    }
-
-    #[test]
-    fn custom_def_shadows_builtin_instead_of_duplicating_it() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        db::save_custom_var_def(
-            &app.conn,
-            &CustomVarDef {
-                name: "PATH".to_string(),
-                kind: VarKind::List,
-                separator: ";".to_string(),
-            },
-        )?;
-
-        app.refresh_var_options()?;
-
-        let path_opts: Vec<_> = app
-            .var_options
-            .iter()
-            .filter(|o| o.name == "PATH")
-            .collect();
-        assert_eq!(
-            path_opts.len(),
-            1,
-            "a custom def must shadow the builtin of the same name, not duplicate it"
-        );
-        assert_eq!(
-            path_opts[0].separator, ";",
-            "the custom def must take precedence over the builtin"
-        );
-
-        let rows = crate::tui::select::compute_var_rows(&app);
-        assert_eq!(
-            rows.iter().filter(|r| r.name == "PATH").count(),
-            1,
-            "the Vars list must show one row per var name"
-        );
-        Ok(())
-    }
-
-    fn known_rows(app: &AppState) -> Vec<crate::tui::select::VarRow> {
-        crate::tui::select::compute_var_rows(app)
-            .into_iter()
-            .filter(|r| matches!(r.source, crate::tui::select::VarSource::Known(_)))
-            .collect()
-    }
-
-    #[test]
-    fn vars_view_shows_no_catalog_rows_without_filter() {
-        let app = test_app(&["default"]);
-        assert!(known_rows(&app).is_empty());
-    }
-
-    #[test]
-    fn vars_filter_lists_known_catalog_vars_after_defined_ones() {
-        let mut app = test_app(&["default"]);
-        app.vars_filter = "pg".to_string();
-        let rows = crate::tui::select::compute_var_rows(&app);
-        let known = known_rows(&app);
-        assert!(known.iter().any(|r| r.name == "PGHOST"));
-        let first_known = rows
-            .iter()
-            .position(|r| matches!(r.source, crate::tui::select::VarSource::Known(_)))
-            .expect("known rows present");
-        assert!(rows[..first_known]
-            .iter()
-            .all(|r| r.source == crate::tui::select::VarSource::Defined));
-    }
-
-    #[test]
-    fn vars_filter_offers_pattern_match_for_typed_name() {
-        let mut app = test_app(&["default"]);
-        app.vars_filter = "PGFOO".to_string();
-        let known = known_rows(&app);
-        assert_eq!(known.len(), 1);
-        assert_eq!(known[0].name, "PGFOO");
-        assert_eq!(known[0].kind, VarKind::Scalar);
-    }
-
-    #[test]
-    fn vars_filter_skips_catalog_names_already_defined() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        app.define_var(&CustomVarDef {
-            name: "PGHOST".to_string(),
-            kind: VarKind::Scalar,
-            separator: String::new(),
-        })?;
-        app.vars_filter = "PGHOST".to_string();
-        let rows = crate::tui::select::compute_var_rows(&app);
-        assert_eq!(rows.iter().filter(|r| r.name == "PGHOST").count(), 1);
-        assert!(known_rows(&app).iter().all(|r| r.name != "PGHOST"));
-        Ok(())
-    }
-
-    #[test]
-    fn known_var_is_saved_only_once_it_gets_a_value() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        app.vars_filter = "PGHOST".to_string();
-
-        app.define_known_var("PGHOST")?;
-        assert!(db::load_custom_var_defs(&app.conn)?.is_empty());
-
-        app.replace_var_parts(
-            "PGHOST",
-            vec![Entry::CustomScalar {
-                name: "PGHOST".to_string(),
-                value: "localhost".to_string(),
-            }],
-        )?;
-        app.define_known_var("PGHOST")?;
-
-        let saved = db::load_custom_var_defs(&app.conn)?;
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].kind, VarKind::Scalar);
-        assert_eq!(app.selected_var_name().as_deref(), Some("PGHOST"));
-        Ok(())
-    }
-
-    #[test]
-    fn define_known_var_ignores_unknown_and_defined_vars() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        app.add_env_var(Entry::CustomScalar {
-            name: "SOMETHING_RANDOM".to_string(),
-            value: "x".to_string(),
-        })?;
-        app.add_env_var(Entry::CC("clang".to_string()))?;
-        app.define_known_var("SOMETHING_RANDOM")?;
-        app.define_known_var("CC")?;
-        assert!(db::load_custom_var_defs(&app.conn)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn define_var_persists_and_selects_the_new_row() -> Result<()> {
-        let mut app = test_app(&["default"]);
-        app.vars_filter = "GOPATH".to_string();
-        let row = known_rows(&app)
-            .into_iter()
-            .next()
-            .expect("GOPATH is known");
-        let crate::tui::select::VarSource::Known(m) = row.source else {
-            panic!("expected known row");
-        };
-        app.define_var(&m.def)?;
-
-        let saved = db::load_custom_var_defs(&app.conn)?;
-        assert!(saved
-            .iter()
-            .any(|d| d.name == "GOPATH" && d.kind == VarKind::List && d.separator == ":"));
-        assert_eq!(app.selected_var_name().as_deref(), Some("GOPATH"));
+        assert!(app.delete_profile(1)?);
+        assert!(!app.delete_profile(0)?);
+        assert!(!app.delete_profile(5)?);
         Ok(())
     }
 
     #[test]
     fn delete_profile_does_not_remove_last_profile() -> Result<()> {
         let mut app = test_app(&["default"]);
-
         app.delete_profile(0)?;
-
         assert_eq!(app.profiles.len(), 1);
-        assert_eq!(app.profiles[0].name, "default");
-        assert_eq!(app.active_profile_index, 0);
-
-        let count: i64 = app
-            .conn
-            .query_row("SELECT COUNT(*) FROM profiles", [], |row| row.get(0))?;
-        assert_eq!(count, 1);
-
+        assert_eq!(profile_count(&app), 1);
         Ok(())
     }
 }

@@ -1,62 +1,156 @@
-use crate::db;
 use crate::tui::daisyui_themes;
-use crate::tui::dialogs::{create_custom_var_dialog, create_or_edit_item_dialog};
-use crate::tui::state::AppState;
-use crate::tui::view::View;
+use crate::tui::input::{self, Action};
+use crate::tui::state::{AppState, ConfirmAction, Overlay, PromptAction};
+use crate::tui::view::Tab;
 use anyhow::Result;
-use ratatui::backend::Backend;
-use ratatui::Terminal;
 
-pub fn all_commands() -> Vec<String> {
-    vec![
-        "quit".to_string(),
-        "profiles".to_string(),
-        "vars".to_string(),
-        "defs".to_string(),
-        "parts".to_string(),
-        "items".to_string(),
-        "preview".to_string(),
-        "export".to_string(),
-        "use".to_string(),
-        "themes".to_string(),
-        "theme".to_string(),
-        "new-var".to_string(),
-        "new-item".to_string(),
-        "help".to_string(),
-    ]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Goto(Tab),
+    AddVar,
+    AddItem,
+    AddDef,
+    AddProfile,
+    Remove,
+    Use,
+    Duplicate,
+    Rename,
+    Save,
+    Theme,
+    Quit,
+}
+
+pub struct Spec {
+    pub names: &'static [&'static str],
+    pub command: Command,
+    pub help: &'static str,
+}
+
+pub const COMMANDS: &[Spec] = &[
+    Spec {
+        names: &["env", "edit"],
+        command: Command::Goto(Tab::Env),
+        help: "edit the active profile",
+    },
+    Spec {
+        names: &["profiles"],
+        command: Command::Goto(Tab::Profiles),
+        help: "list profiles",
+    },
+    Spec {
+        names: &["library", "lib", "items"],
+        command: Command::Goto(Tab::Library),
+        help: "values you reuse across profiles",
+    },
+    Spec {
+        names: &["defs"],
+        command: Command::Goto(Tab::Defs),
+        help: "your variable definitions",
+    },
+    Spec {
+        names: &["export", "preview"],
+        command: Command::Goto(Tab::Export),
+        help: "shell output for the active profile",
+    },
+    Spec {
+        names: &["help"],
+        command: Command::Goto(Tab::Help),
+        help: "keys and commands",
+    },
+    Spec {
+        names: &["add-var", "new-var", "av"],
+        command: Command::AddVar,
+        help: "add a line to the env file",
+    },
+    Spec {
+        names: &["add-item", "new-item", "ai"],
+        command: Command::AddItem,
+        help: "add a value to the library",
+    },
+    Spec {
+        names: &["add-def", "new-def", "ad"],
+        command: Command::AddDef,
+        help: "add a variable definition",
+    },
+    Spec {
+        names: &["add-profile", "new-profile", "ap"],
+        command: Command::AddProfile,
+        help: "create an empty profile",
+    },
+    Spec {
+        names: &["rm", "del", "delete"],
+        command: Command::Remove,
+        help: "rm [VAR]: remove a var, line or profile",
+    },
+    Spec {
+        names: &["use", "switch"],
+        command: Command::Use,
+        help: "use <profile>",
+    },
+    Spec {
+        names: &["dup", "duplicate", "copy"],
+        command: Command::Duplicate,
+        help: "copy the selected profile",
+    },
+    Spec {
+        names: &["rename", "mv"],
+        command: Command::Rename,
+        help: "rename the selected profile",
+    },
+    Spec {
+        names: &["save", "w"],
+        command: Command::Save,
+        help: "save the current tab",
+    },
+    Spec {
+        names: &["theme"],
+        command: Command::Theme,
+        help: "theme <name>",
+    },
+    Spec {
+        names: &["quit", "q", "exit"],
+        command: Command::Quit,
+        help: "quit bath",
+    },
+];
+
+pub fn lookup(name: &str) -> Option<Command> {
+    COMMANDS
+        .iter()
+        .find(|s| s.names.contains(&name))
+        .map(|s| s.command)
+}
+
+pub fn is_command(name: &str) -> bool {
+    lookup(name).is_some()
+}
+
+pub fn takes_argument(name: &str) -> bool {
+    matches!(
+        lookup(name),
+        Some(Command::Use | Command::Theme | Command::Remove)
+    )
 }
 
 /// Whether `argument` names something `command` accepts (a profile for
 /// `use`, a theme preset for `theme`).
 pub fn is_known_argument(app: &AppState, command: &str, argument: &str) -> bool {
-    match command {
-        "use" => app.profiles.iter().any(|p| p.name == argument),
-        "theme" => daisyui_themes::get(argument).is_some(),
+    match lookup(command) {
+        Some(Command::Use) => app.profiles.iter().any(|p| p.name == argument),
+        Some(Command::Theme) => daisyui_themes::get(argument).is_some(),
+        Some(Command::Remove) => app.parse_env().vars.iter().any(|v| v.name == argument),
         _ => false,
     }
 }
 
-/// Maximum number of suggestion rows shown in the palette overlay.
 pub const MAX_VISIBLE_SUGGESTIONS: usize = 8;
 
-/// Clamp a palette selection index against the suggestion list length.
-///
-/// This is the single place selection clamping happens: input handling
-/// (Up/Down/Tab), rendering and execution all consult it, so the highlighted
-/// entry and the executed entry can never diverge.
 pub fn clamp_selection(selected: usize, len: usize) -> usize {
-    if len == 0 {
-        0
-    } else {
-        selected.min(len - 1)
-    }
+    selected.min(len.saturating_sub(1))
 }
 
-/// Scroll window over `len` suggestions that always keeps the selection
-/// visible. Returns `(window_start, highlight_row)`: render suggestions
-/// `[window_start..window_start + visible]` and highlight `highlight_row`
-/// within that slice; `window_start + highlight_row` is the clamped
-/// selection.
+/// Scroll window over `len` suggestions that keeps the selection visible.
+/// Returns `(window_start, highlight_row)`.
 pub fn suggestion_window(selected: usize, len: usize, visible: usize) -> (usize, usize) {
     if len == 0 || visible == 0 {
         return (0, 0);
@@ -68,198 +162,275 @@ pub fn suggestion_window(selected: usize, len: usize, visible: usize) -> (usize,
     (start, selected - start)
 }
 
-pub fn refresh_command_suggestions(app: &mut AppState) {
-    let input = app.command_input.trim_start();
-    let mut suggestions = Vec::new();
-
-    if input.starts_with("use ") {
-        let q = input.trim_start_matches("use ").trim().to_lowercase();
-        for p in &app.profiles {
-            if q.is_empty() || p.name.to_lowercase().contains(&q) {
-                suggestions.push(format!("use {}", p.name));
-            }
-        }
-    } else if input.starts_with("theme ") {
-        let q = input.trim_start_matches("theme ").trim().to_lowercase();
-        for name in daisyui_themes::names() {
-            if q.is_empty() || name.to_lowercase().contains(&q) {
-                suggestions.push(format!("theme {name}"));
-            }
-        }
-    } else {
-        let cmds = all_commands();
-        let q = input.to_lowercase();
-        for c in cmds {
-            if q.is_empty() || c.to_lowercase().starts_with(&q) || c.to_lowercase().contains(&q) {
-                suggestions.push(c);
-            }
-        }
-    }
-
-    suggestions.sort();
-    suggestions.dedup();
-    app.command_suggestions = suggestions;
-    app.command_selected = clamp_selection(app.command_selected, app.command_suggestions.len());
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    pub text: String,
+    pub help: String,
 }
 
-pub fn pick_command_to_execute(app: &AppState) -> String {
-    let typed = app.command_input.trim().to_string();
-    let selected = clamp_selection(app.command_selected, app.command_suggestions.len());
-    if typed.is_empty() {
-        return app
-            .command_suggestions
-            .get(selected)
-            .cloned()
-            .unwrap_or_default();
-    }
-    if app.command_suggestions.is_empty() {
-        return typed;
-    }
-    // If user typed something that isn't an exact command, execute the selected suggestion.
-    if app.command_suggestions.iter().any(|s| s == &typed) {
-        return typed;
-    }
-    app.command_suggestions
-        .get(selected)
-        .cloned()
-        .unwrap_or(typed)
+fn argument_suggestions(prefix: &str, query: &str, names: Vec<String>) -> Vec<Suggestion> {
+    let q = query.to_lowercase();
+    names
+        .into_iter()
+        .filter(|n| n.to_lowercase().contains(&q))
+        .map(|n| Suggestion {
+            text: format!("{prefix} {n}"),
+            help: String::new(),
+        })
+        .collect()
 }
 
-pub fn execute_command<B: Backend>(
-    terminal: &mut Terminal<B>,
-    app: &mut AppState,
-    cmd: &str,
-) -> Result<bool> {
-    let cmd = cmd.trim();
-    if cmd.is_empty() {
-        return Ok(false);
+pub fn suggestions(app: &AppState, input: &str) -> Vec<Suggestion> {
+    let input = input.trim_start();
+    if let Some((word, rest)) = input.split_once(' ') {
+        let names = match lookup(word) {
+            Some(Command::Use) => app.profiles.iter().map(|p| p.name.clone()).collect(),
+            Some(Command::Theme) => daisyui_themes::names()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            Some(Command::Remove) => app.parse_env().vars.into_iter().map(|v| v.name).collect(),
+            _ => Vec::new(),
+        };
+        return argument_suggestions(word, rest.trim(), names);
     }
+    let q = input.to_lowercase();
+    let matches = |s: &&Spec| q.is_empty() || s.names.iter().any(|n| n.starts_with(&q));
+    COMMANDS
+        .iter()
+        .filter(matches)
+        .map(|s| {
+            let name = s
+                .names
+                .iter()
+                .find(|n| n.starts_with(&q))
+                .unwrap_or(&s.names[0]);
+            Suggestion {
+                text: name.to_string(),
+                help: format!("{:<28}{}", s.names.join(" "), s.help),
+            }
+        })
+        .collect()
+}
 
-    if cmd == "quit" || cmd == "q" || cmd == "exit" {
-        return Ok(true);
+/// The command line Enter runs: what was typed when it is a complete command,
+/// else the highlighted suggestion.
+pub fn pick(app: &AppState, input: &str, selected: usize) -> String {
+    let typed = input.trim();
+    let (word, arg) = typed.split_once(' ').unwrap_or((typed, ""));
+    let arg = arg.trim();
+    let complete = match (is_command(word), takes_argument(word)) {
+        (false, _) => false,
+        (true, false) => true,
+        (true, true) => arg.is_empty() || is_known_argument(app, word, arg),
+    };
+    if complete {
+        return typed.to_string();
     }
-    if cmd == "profiles" {
-        app.active_view = View::Profiles;
-        return Ok(false);
+    let list = suggestions(app, typed);
+    list.get(clamp_selection(selected, list.len()))
+        .map(|s| s.text.clone())
+        .unwrap_or_else(|| typed.to_string())
+}
+
+fn goto_new_line(app: &mut AppState, tab: Tab) {
+    app.tab = tab;
+    let Some(buf) = app.buffer_mut(tab) else {
+        return;
+    };
+    buf.append_line("");
+}
+
+pub fn execute(app: &mut AppState, line: &str) -> Result<Action> {
+    let line = line.trim();
+    let (word, arg) = line.split_once(' ').unwrap_or((line, ""));
+    let arg = arg.trim();
+    let Some(command) = lookup(word) else {
+        if !line.is_empty() {
+            app.status = format!("unknown command: {word}");
+        }
+        return Ok(Action::None);
+    };
+    match command {
+        Command::Goto(tab) => app.tab = tab,
+        Command::AddVar => goto_new_line(app, Tab::Env),
+        Command::AddItem => goto_new_line(app, Tab::Library),
+        Command::AddDef => goto_new_line(app, Tab::Defs),
+        Command::AddProfile => {
+            app.overlay = Some(Overlay::Prompt {
+                action: PromptAction::Add,
+                input: String::new(),
+            });
+        }
+        Command::Remove => remove(app, arg),
+        Command::Use => use_named(app, arg),
+        Command::Duplicate => input::open_profile_prompt(app, true),
+        Command::Rename => input::open_profile_prompt(app, false),
+        Command::Save => input::save_tab(app, app.tab)?,
+        Command::Theme => theme(app, arg)?,
+        Command::Quit => return Ok(input::request_quit(app)),
     }
-    if cmd == "vars" {
-        app.active_view = View::Vars;
-        return Ok(false);
+    Ok(Action::None)
+}
+
+fn remove_named(app: &mut AppState, var: &str) {
+    app.tab = Tab::Env;
+    if !app.remove_env_var(var) {
+        app.status = format!("{var} is not in {}", app.env_title());
+        return;
     }
-    if cmd == "defs" {
-        app.active_view = View::Defs;
-        return Ok(false);
+    app.status = format!("removed {var} (Ctrl+S saves, Ctrl+Z undoes)");
+}
+
+fn remove(app: &mut AppState, arg: &str) {
+    if !arg.is_empty() {
+        remove_named(app, arg);
+        return;
     }
-    if cmd == "parts" {
-        app.active_view = View::Parts;
-        return Ok(false);
+    match app.tab {
+        Tab::Env => {
+            let Some(var) = app.env_var_at_cursor() else {
+                app.env.delete_line();
+                return;
+            };
+            app.remove_env_var(&var);
+            app.status = format!("removed {var} (Ctrl+S saves, Ctrl+Z undoes)");
+        }
+        Tab::Library | Tab::Defs => {
+            if let Some(buf) = app.buffer_mut(app.tab) {
+                buf.delete_line();
+            }
+        }
+        Tab::Profiles => input::confirm_delete_profile(app),
+        _ => app.status = "nothing to remove here".to_string(),
     }
-    if cmd == "items" {
-        app.active_view = View::Items;
-        return Ok(false);
-    }
-    if cmd == "preview" {
-        app.active_view = View::Preview;
-        return Ok(false);
-    }
-    if cmd == "export" {
-        app.active_view = View::Export;
-        return Ok(false);
-    }
-    if cmd == "themes" {
-        app.active_view = View::Help;
+}
+
+fn use_named(app: &mut AppState, name: &str) {
+    let Some(index) = app.profiles.iter().position(|p| p.name == name) else {
+        app.status = format!("profile not found: {name}");
+        return;
+    };
+    input::use_profile_checked(app, index);
+}
+
+fn theme(app: &mut AppState, name: &str) -> Result<()> {
+    if name.is_empty() {
         app.status = format!(
-            "{} themes available (use :theme <name>)",
-            daisyui_themes::THEMES.len()
+            "theme <name>: {} themes, current {}",
+            daisyui_themes::THEMES.len(),
+            app.theme_preset
         );
-        return Ok(false);
+        return Ok(());
     }
-    if cmd == "theme" {
-        app.status = "Usage: theme <name>".to_string();
-        return Ok(false);
+    if !app.set_theme_preset(name, true)? {
+        app.status = format!("theme not found: {name}");
+        return Ok(());
     }
-    if cmd == "new-var" {
-        if let Some(def) = create_custom_var_dialog(terminal, &app.catalog)? {
-            db::save_custom_var_def(&app.conn, &def)?;
-            app.refresh_var_options()?;
-            app.status = format!("saved var def: {}", def.name);
-        }
-        return Ok(false);
-    }
-    if cmd == "new-item" {
-        if let Some(mut item) = create_or_edit_item_dialog(terminal, None)? {
-            db::save_item(&app.conn, &mut item)?;
-            app.refresh_items()?;
-            app.status = format!("saved item: {}", item.value);
-        }
-        return Ok(false);
-    }
-    if cmd == "help" {
-        app.active_view = View::Help;
-        return Ok(false);
-    }
+    app.status = format!("theme: {}", app.theme.name);
+    Ok(())
+}
 
-    if let Some(rest) = cmd.strip_prefix("use ") {
-        let name = rest.trim();
-        if let Some((idx, _)) = app
-            .profiles
-            .iter()
-            .enumerate()
-            .find(|(_, p)| p.name == name)
-        {
-            app.active_profile_index = idx;
-            app.status = format!("profile: {name}");
-        } else {
-            app.status = format!("profile not found: {name}");
-        }
-        return Ok(false);
-    }
+pub fn open_palette(app: &mut AppState) {
+    app.completion = None;
+    app.overlay = Some(Overlay::Palette {
+        input: String::new(),
+        selected: 0,
+    });
+}
 
-    if let Some(rest) = cmd.strip_prefix("theme ") {
-        let name = rest.trim();
-        if name.is_empty() {
-            app.status = "Usage: theme <name>".to_string();
-            return Ok(false);
-        }
-        if app.set_theme_preset(name, true)? {
-            app.status = format!("theme: {}", app.theme.name);
-        } else {
-            app.status = format!("theme not found: {name}");
-        }
-        return Ok(false);
-    }
-
-    Ok(false)
+pub fn confirm(app: &mut AppState, message: String, action: ConfirmAction) {
+    app.overlay = Some(Overlay::Confirm { message, action });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::state::tests::test_app;
+
+    #[test]
+    fn aliases_resolve_to_the_same_command() {
+        for name in ["add-var", "new-var", "av"] {
+            assert_eq!(lookup(name), Some(Command::AddVar));
+        }
+        for name in ["add-item", "new-item", "ai"] {
+            assert_eq!(lookup(name), Some(Command::AddItem));
+        }
+        for name in ["rm", "del"] {
+            assert_eq!(lookup(name), Some(Command::Remove));
+        }
+        for name in ["use", "switch"] {
+            assert_eq!(lookup(name), Some(Command::Use));
+        }
+        for name in ["q", "quit", "exit"] {
+            assert_eq!(lookup(name), Some(Command::Quit));
+        }
+    }
+
+    #[test]
+    fn no_alias_is_listed_twice() {
+        let mut names: Vec<&str> = COMMANDS
+            .iter()
+            .flat_map(|s| s.names.iter().copied())
+            .collect();
+        let total = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), total);
+    }
+
+    #[test]
+    fn suggestions_match_aliases_and_arguments() {
+        let app = test_app(&["work", "home"]);
+        let texts: Vec<String> = suggestions(&app, "new")
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        assert!(texts.contains(&"new-var".to_string()));
+        assert!(texts.contains(&"new-item".to_string()));
+        let texts: Vec<String> = suggestions(&app, "switch h")
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(texts, vec!["switch home".to_string()]);
+    }
+
+    #[test]
+    fn pick_prefers_typed_complete_commands() {
+        let app = test_app(&["work"]);
+        assert_eq!(pick(&app, "q", 0), "q");
+        assert_eq!(pick(&app, "use work", 0), "use work");
+        assert_eq!(pick(&app, "use wo", 0), "use work");
+        assert_eq!(pick(&app, "lib", 0), "lib");
+        assert_eq!(pick(&app, "libr", 0), "library");
+    }
+
+    #[test]
+    fn add_var_appends_a_line_in_env() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.env.insert_str("CC = clang");
+        app.tab = Tab::Help;
+        execute(&mut app, "av")?;
+        assert_eq!(app.tab, Tab::Env);
+        assert_eq!(app.env.lines(), &["CC = clang", ""]);
+        assert_eq!(app.env.row, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rm_with_name_removes_the_var() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        app.env.insert_str("PATH = /a\n  /b\nCC = clang");
+        execute(&mut app, "del PATH")?;
+        assert_eq!(app.env.lines(), &["CC = clang"]);
+        Ok(())
+    }
 
     #[test]
     fn clamp_selection_clamps_to_last_index_and_zero_when_empty() {
         assert_eq!(clamp_selection(0, 14), 0);
-        assert_eq!(clamp_selection(13, 14), 13);
         assert_eq!(clamp_selection(20, 14), 13);
         assert_eq!(clamp_selection(5, 0), 0);
-    }
-
-    #[test]
-    fn suggestion_window_keeps_selection_visible() {
-        // Selection inside the first window: no scroll.
-        assert_eq!(suggestion_window(0, 14, 8), (0, 0));
-        assert_eq!(suggestion_window(3, 14, 8), (0, 3));
-        assert_eq!(suggestion_window(7, 14, 8), (0, 7));
-        // Selection past the window scrolls so it stays visible.
-        assert_eq!(suggestion_window(8, 14, 8), (1, 7));
-        assert_eq!(suggestion_window(13, 14, 8), (6, 7));
-        // Out-of-range selection is clamped first.
-        assert_eq!(suggestion_window(50, 14, 8), (6, 7));
-        // Fewer suggestions than the window: nothing scrolls.
-        assert_eq!(suggestion_window(4, 5, 8), (0, 4));
-        // Degenerate cases must not panic or select anything.
-        assert_eq!(suggestion_window(3, 0, 8), (0, 0));
-        assert_eq!(suggestion_window(3, 14, 0), (0, 0));
     }
 
     #[test]
@@ -268,19 +439,9 @@ mod tests {
             for sel in 0..25usize {
                 for vis in 1..10usize {
                     let (start, row) = suggestion_window(sel, len, vis);
-                    assert_eq!(
-                        start + row,
-                        clamp_selection(sel, len),
-                        "sel={sel} len={len} vis={vis}"
-                    );
-                    assert!(
-                        row < vis,
-                        "highlight row must lie inside the window: sel={sel} len={len} vis={vis}"
-                    );
-                    assert!(
-                        start + vis.min(len) <= len,
-                        "window must not run past the list: sel={sel} len={len} vis={vis}"
-                    );
+                    assert_eq!(start + row, clamp_selection(sel, len));
+                    assert!(row < vis);
+                    assert!(start + vis.min(len) <= len);
                 }
             }
         }

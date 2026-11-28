@@ -1,11 +1,9 @@
 pub mod app;
+pub mod buffer;
 pub mod commands;
 pub mod daisyui_themes;
-pub mod dialogs;
-pub mod editor;
 pub mod highlight;
 pub mod input;
-pub mod select;
 pub mod state;
 pub mod theme;
 pub mod ui;

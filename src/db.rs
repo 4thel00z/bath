@@ -117,8 +117,8 @@ pub fn save_custom_var_def(conn: &Connection, def: &CustomVarDef) -> Result<()> 
     Ok(())
 }
 
-pub fn load_custom_var_defs(_conn: &Connection) -> Result<Vec<CustomVarDef>> {
-    let mut stmt = _conn.prepare("SELECT name, kind, separator FROM custom_vars ORDER BY name")?;
+pub fn load_custom_var_defs(conn: &Connection) -> Result<Vec<CustomVarDef>> {
+    let mut stmt = conn.prepare("SELECT name, kind, separator FROM custom_vars ORDER BY name")?;
     let rows = stmt.query_map([], |row| {
         let name: String = row.get(0)?;
         let kind_s: String = row.get(1)?;
@@ -195,6 +195,11 @@ pub fn load_all_profiles(conn: &Connection) -> Result<Vec<EnvProfile>> {
 }
 
 /// Delete a profile by name.
+pub fn delete_custom_var_def(conn: &Connection, name: &str) -> Result<()> {
+    conn.execute("DELETE FROM custom_vars WHERE name = ?1", params![name])?;
+    Ok(())
+}
+
 pub fn delete_profile(conn: &Connection, name: &str) -> Result<()> {
     conn.execute("DELETE FROM profiles WHERE name = ?1", params![name])?;
     Ok(())

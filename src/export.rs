@@ -77,7 +77,8 @@ fn entry_value(entry: &Entry) -> String {
 }
 
 /// Generates an export command for a single Entry (treated as the new value).
-pub fn generate_export_line(entry: &Entry, mode: OperationMode) -> String {
+#[cfg(test)]
+fn generate_export_line(entry: &Entry, mode: OperationMode) -> String {
     let var_name = entry.var_name();
     let value = entry_value(entry);
     let sep = entry.separator();

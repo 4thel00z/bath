@@ -1,33 +1,62 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum View {
+pub enum Tab {
+    Env,
     Profiles,
-    Vars,
-    Parts,
-    Items,
+    Library,
     Defs,
-    Preview,
     Export,
     Help,
 }
 
-impl View {
-    pub fn title(self) -> &'static str {
-        match self {
-            View::Profiles => "Profiles",
-            View::Vars => "Vars",
-            View::Parts => "Parts",
-            View::Items => "Items",
-            View::Defs => "Defs",
-            View::Preview => "Preview",
-            View::Export => "Export",
-            View::Help => "Help",
-        }
+pub const TABS: [Tab; 6] = [
+    Tab::Env,
+    Tab::Profiles,
+    Tab::Library,
+    Tab::Defs,
+    Tab::Export,
+    Tab::Help,
+];
+
+impl Tab {
+    fn index(self) -> usize {
+        TABS.iter().position(|t| *t == self).unwrap_or(0)
     }
 
-    pub fn is_filterable(self) -> bool {
-        matches!(
-            self,
-            View::Profiles | View::Vars | View::Parts | View::Items | View::Defs
-        )
+    pub fn next(self) -> Tab {
+        TABS[(self.index() + 1) % TABS.len()]
+    }
+
+    pub fn prev(self) -> Tab {
+        TABS[(self.index() + TABS.len() - 1) % TABS.len()]
+    }
+
+    /// Tab for Alt+1..6.
+    pub fn from_digit(c: char) -> Option<Tab> {
+        let n = c.to_digit(10)? as usize;
+        TABS.get(n.checked_sub(1)?).copied()
+    }
+
+    pub fn is_buffer(self) -> bool {
+        matches!(self, Tab::Env | Tab::Library | Tab::Defs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_and_prev_wrap() {
+        assert_eq!(Tab::Help.next(), Tab::Env);
+        assert_eq!(Tab::Env.prev(), Tab::Help);
+        assert_eq!(Tab::Profiles.prev(), Tab::Env);
+    }
+
+    #[test]
+    fn digits_map_to_tabs() {
+        assert_eq!(Tab::from_digit('1'), Some(Tab::Env));
+        assert_eq!(Tab::from_digit('6'), Some(Tab::Help));
+        assert_eq!(Tab::from_digit('0'), None);
+        assert_eq!(Tab::from_digit('7'), None);
     }
 }
