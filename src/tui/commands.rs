@@ -80,7 +80,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec {
         names: &["rm", "del", "delete"],
         command: Command::Remove,
-        help: "rm [VAR]: remove a var, line or profile",
+        help: "rm [VAR]: remove a var, value, def or profile",
     },
     Spec {
         names: &["use", "switch"],
@@ -254,8 +254,8 @@ pub fn execute(app: &mut AppState, line: &str) -> Result<Action> {
     match command {
         Command::Goto(tab) => app.tab = tab,
         Command::AddVar => goto_new_line(app, Tab::Env),
-        Command::AddItem => goto_new_line(app, Tab::Library),
-        Command::AddDef => goto_new_line(app, Tab::Defs),
+        Command::AddItem => input::open_item_prompt(app, false),
+        Command::AddDef => input::open_def_prompt(app, false),
         Command::AddProfile => {
             app.overlay = Some(Overlay::Prompt {
                 action: PromptAction::Add,
@@ -296,11 +296,8 @@ fn remove(app: &mut AppState, arg: &str) {
             app.remove_env_var(&var);
             app.status = format!("removed {var} (Ctrl+S saves, Ctrl+Z undoes)");
         }
-        Tab::Library | Tab::Defs => {
-            if let Some(buf) = app.buffer_mut(app.tab) {
-                buf.delete_line();
-            }
-        }
+        Tab::Library => input::confirm_delete_item(app),
+        Tab::Defs => input::confirm_delete_def(app),
         Tab::Profiles => input::confirm_delete_profile(app),
         _ => app.status = "nothing to remove here".to_string(),
     }

@@ -1,4 +1,4 @@
-//! Text forms of the defs tab (`NAME  list  ':'`) and the library tab
+//! One-line text forms of definitions (`NAME  list  ':'`) and library values
 //! (`value  # tag, tag`).
 
 use crate::config::{CatalogItem, CustomVarDef, ItemKind, VarKind};
@@ -128,27 +128,6 @@ pub fn format_library(items: &[CatalogItem]) -> Vec<String> {
         .collect()
 }
 
-pub fn parse_library(lines: &[String]) -> (Vec<LibraryLine>, Vec<Diagnostic>) {
-    let mut out: Vec<LibraryLine> = Vec::new();
-    let mut diags = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let parsed = split_tags(line);
-        if parsed.value.is_empty() && parsed.tags.is_empty() {
-            continue;
-        }
-        if parsed.value.is_empty() {
-            error(&mut diags, i, "tags without a value".to_string());
-            continue;
-        }
-        if out.iter().any(|l| l.value == parsed.value) {
-            error(&mut diags, i, format!("{} is listed twice", parsed.value));
-            continue;
-        }
-        out.push(parsed);
-    }
-    (out, diags)
-}
-
 fn guess_kind(value: &str) -> ItemKind {
     if value.contains('/') {
         return ItemKind::Path;
@@ -245,17 +224,10 @@ mod tests {
         }];
         let mut text = format_library(&items);
         text.push("-fsanitize=address".into());
-        let (parsed, diags) = parse_library(&text);
-        assert!(diags.is_empty());
+        let parsed: Vec<LibraryLine> = text.iter().map(|l| split_tags(l)).collect();
         let built = build_items(&parsed, &items);
         assert_eq!(built[0], items[0]);
         assert_eq!(built[1].id, None);
         assert_eq!(built[1].kind, ItemKind::Text);
-    }
-
-    #[test]
-    fn library_duplicates_are_errors() {
-        let (_, diags) = parse_library(&lines("/a\n\n/a  # x\n   # t"));
-        assert_eq!(diags.len(), 2);
     }
 }
