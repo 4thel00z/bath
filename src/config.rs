@@ -87,7 +87,14 @@ pub enum Entry {
         value: String,
         separator: String,
     },
+    /// A variable whose value lives encrypted in the profile's secrets.
+    Secret {
+        name: String,
+    },
 }
+
+/// How a secret value is displayed instead of its plaintext.
+pub const SECRET_MASK: &str = "••••";
 
 impl Entry {
     /// Returns the corresponding environment variable name.
@@ -114,9 +121,9 @@ impl Entry {
             Entry::CollectGCCOptions(_) => Cow::Borrowed("COLLECT_GCC_OPTIONS"),
             Entry::Lang(_) => Cow::Borrowed("LANG"),
 
-            Entry::CustomScalar { name, .. } | Entry::CustomPart { name, .. } => {
-                Cow::Owned(name.clone())
-            }
+            Entry::CustomScalar { name, .. }
+            | Entry::CustomPart { name, .. }
+            | Entry::Secret { name } => Cow::Owned(name.clone()),
         }
     }
 
@@ -242,6 +249,7 @@ impl std::fmt::Display for Entry {
 
             Entry::CustomScalar { name, value } => write!(f, "{}: {}", name, value),
             Entry::CustomPart { name, value, .. } => write!(f, "{}: {}", name, value),
+            Entry::Secret { name } => write!(f, "{}: {}", name, SECRET_MASK),
         }
     }
 }

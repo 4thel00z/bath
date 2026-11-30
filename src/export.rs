@@ -1,6 +1,6 @@
 // src/export.rs
 
-use crate::config::{Entry, EnvProfile};
+use crate::config::{Entry, EnvProfile, SECRET_MASK};
 use crate::db;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -73,6 +73,7 @@ fn entry_value(entry: &Entry) -> String {
         | Entry::Lang(s) => s.clone(),
         Entry::CustomScalar { value, .. } => value.clone(),
         Entry::CustomPart { value, .. } => value.clone(),
+        Entry::Secret { .. } => SECRET_MASK.to_string(),
     }
 }
 
@@ -132,6 +133,7 @@ pub fn generate_full_export(profile: &EnvProfile, mode: OperationMode) -> String
 pub fn export_profile(profile_name: &str, mode: OperationMode) -> Result<()> {
     let conn = db::establish_connection()?;
     let profile: EnvProfile = db::load_profile(&conn, profile_name)?;
+    let profile = crate::secrets::revealed(&conn, &profile)?;
     let out = generate_full_export(&profile, mode);
     if !out.is_empty() {
         println!("{out}");
@@ -166,7 +168,7 @@ fn run_export_picker(
             let size = f.size();
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(3), Constraint::Min(0)].as_ref())
+                .constraints([Constraint::Length(3), Constraint::Min(0)])
                 .split(size);
             let block = Block::default()
                 .borders(Borders::ALL)

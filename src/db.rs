@@ -51,6 +51,43 @@ pub fn initialize_db(conn: &Connection) -> Result<()> {
         )",
         [],
     )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS secrets (
+            profile TEXT PRIMARY KEY,
+            ciphertext BLOB NOT NULL
+        )",
+        [],
+    )?;
+    Ok(())
+}
+
+/// The encrypted secrets of a profile, if it has any.
+pub fn load_secrets(conn: &Connection, profile: &str) -> Result<Option<Vec<u8>>> {
+    let mut stmt = conn.prepare("SELECT ciphertext FROM secrets WHERE profile = ?1")?;
+    let mut rows = stmt.query_map([profile], |row| row.get::<_, Vec<u8>>(0))?;
+    Ok(rows.next().transpose()?)
+}
+
+pub fn save_secrets(conn: &Connection, profile: &str, ciphertext: &[u8]) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO secrets (profile, ciphertext) VALUES (?1, ?2)",
+        params![profile, ciphertext],
+    )?;
+    Ok(())
+}
+
+pub fn delete_secrets(conn: &Connection, profile: &str) -> Result<()> {
+    conn.execute("DELETE FROM secrets WHERE profile = ?1", params![profile])?;
+    Ok(())
+}
+
+/// Give `to` the same encrypted secrets as `from`.
+pub fn copy_secrets(conn: &Connection, from: &str, to: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO secrets (profile, ciphertext)
+         SELECT ?2, ciphertext FROM secrets WHERE profile = ?1",
+        params![from, to],
+    )?;
     Ok(())
 }
 
@@ -170,6 +207,10 @@ pub fn rename_profile(conn: &Connection, old_name: &str, new_name: &str) -> Resu
     if updated == 0 {
         anyhow::bail!("profile not found: {old_name}");
     }
+    conn.execute(
+        "UPDATE secrets SET profile = ?1 WHERE profile = ?2",
+        params![new_name, old_name],
+    )?;
     Ok(())
 }
 
@@ -211,7 +252,7 @@ pub fn delete_custom_var_def(conn: &Connection, name: &str) -> Result<()> {
 
 pub fn delete_profile(conn: &Connection, name: &str) -> Result<()> {
     conn.execute("DELETE FROM profiles WHERE name = ?1", params![name])?;
-    Ok(())
+    delete_secrets(conn, name)
 }
 
 /// Record an applied def change; sets its id.

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BathConfig {
     pub theme: Option<ThemeSection>,
+    pub encryption: Option<crate::encryption::EncryptionSection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -538,6 +539,7 @@ mod tests {
                 preset: Some("nord".to_string()),
                 ..Default::default()
             }),
+            encryption: None,
         };
 
         let out = render_config(Some(existing), &cfg).unwrap();
@@ -573,6 +575,7 @@ mod tests {
                 preset: Some("nord".to_string()),
                 ..Default::default()
             }),
+            encryption: None,
         };
         let out = render_config(None, &cfg).unwrap();
         let parsed: BathConfig = toml::from_str(&out).unwrap();

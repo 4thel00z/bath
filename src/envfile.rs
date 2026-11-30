@@ -1,7 +1,7 @@
 //! The profile as editable text: `NAME = value` lines, list values continued
 //! on indented lines. Parsing, formatting and conversion to entries.
 
-use crate::config::{CustomVarDef, Entry, PathEntry, VarKind};
+use crate::config::{CustomVarDef, Entry, PathEntry, VarKind, SECRET_MASK};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -312,6 +312,7 @@ pub fn entry_value(entry: &Entry) -> String {
         | Entry::CollectGCCOptions(v)
         | Entry::Lang(v) => v.clone(),
         Entry::CustomScalar { value, .. } | Entry::CustomPart { value, .. } => value.clone(),
+        Entry::Secret { .. } => SECRET_MASK.to_string(),
     }
 }
 
@@ -349,7 +350,7 @@ pub fn builtin_entry(name: &str, value: String) -> Option<Entry> {
 
 fn entry_kind(entry: &Entry) -> (VarKind, String) {
     match entry {
-        Entry::CustomScalar { .. } => (VarKind::Scalar, String::new()),
+        Entry::CustomScalar { .. } | Entry::Secret { .. } => (VarKind::Scalar, String::new()),
         Entry::CustomPart { separator, .. } => (VarKind::List, separator.clone()),
         Entry::RanLib(_)
         | Entry::CC(_)
