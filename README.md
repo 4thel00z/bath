@@ -140,6 +140,18 @@ bath export my_profile --mode append
 bath export --help
 ```
 
+- **Edit profiles without the TUI**:
+
+```bash
+bath set aws 'AWS_ACCESS_KEY_ID=$MY_KEY_ID' AWS_REGION=us-east-1   # creates the profile if needed
+bath show aws
+bath unset aws AWS_REGION
+bath list
+bath rm aws
+```
+
+Values are exported inside double quotes, so a single-quoted `$VAR` is stored as is and expands when you `eval` the export.
+
 ## Data storage
 
 Bath stores profiles in a SQLite database at:
