@@ -203,6 +203,16 @@ pre-commit install
 pre-commit run -a
 ```
 
+### Agent skill
+
+`.claude/skills/bath/SKILL.md` teaches coding agents such as Claude Code how to use bath: the CLI, secrets, export modes and common mistakes. To use it everywhere, link it into your skills folder:
+
+```bash
+ln -s "$PWD/.claude/skills/bath" ~/.claude/skills/bath
+```
+
+Update it whenever a command or flag changes.
+
 ### CI
 
 GitHub Actions runs the following on every push and pull request:
