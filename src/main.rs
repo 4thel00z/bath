@@ -6,16 +6,18 @@ use clap::{Parser, Subcommand};
 mod catalog;
 mod config;
 mod db;
+mod encryption;
 mod envfile;
 mod export;
 mod history;
 mod listfiles;
 mod profiles;
+mod secrets;
 mod tui;
 mod tui_app;
 
 #[derive(Parser, Debug)]
-#[command(name = "bath", about = "Manage environment variable profiles")]
+#[command(name = "bath", version, about = "Manage environment variable profiles")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -44,9 +46,15 @@ enum Commands {
     /// Set variables in a profile, creating it if needed. `$VAR` in a value expands at eval time.
     Set {
         profile: String,
+        /// Encrypt the values. `NAME` without `=VALUE` asks for the value at a hidden prompt.
+        #[arg(long)]
+        secret: bool,
         #[arg(required = true, value_name = "NAME=VALUE")]
         assignments: Vec<String>,
     },
+    /// Configure encryption for secrets
+    #[command(subcommand)]
+    Encryption(EncryptionCommand),
     /// Remove variables from a profile
     Unset {
         profile: String,
@@ -55,6 +63,17 @@ enum Commands {
     },
     /// Delete a profile
     Rm { profile: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum EncryptionCommand {
+    /// Use an age identity file for secrets. Without one, creates a Secure Enclave
+    /// identity unlocked by Touch ID (needs `age-plugin-se`).
+    Init {
+        /// Identity file to use or create (default: ~/.config/bath/identity.txt)
+        #[arg(long)]
+        identity: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -79,8 +98,17 @@ fn main() -> Result<()> {
         Some(Commands::Show { profile }) => profiles::show(&profile)?,
         Some(Commands::Set {
             profile,
+            secret: false,
             assignments,
         }) => profiles::set(&profile, &assignments)?,
+        Some(Commands::Set {
+            profile,
+            secret: true,
+            assignments,
+        }) => profiles::set_secrets(&profile, &assignments)?,
+        Some(Commands::Encryption(EncryptionCommand::Init { identity })) => {
+            profiles::encryption_init(identity)?
+        }
         Some(Commands::Unset { profile, names }) => profiles::unset(&profile, &names)?,
         Some(Commands::Rm { profile }) => profiles::remove(&profile)?,
         None => {

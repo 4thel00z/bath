@@ -15,7 +15,11 @@
 `bath` is a terminal UI (TUI) tool for managing environment-variable profiles (e.g. `PATH`, compiler flags, and linker flags) backed by SQLite.
 
 <p align="center">
-  <img src="assets/bath.gif" alt="bath demo" />
+  <img src="assets/bath.gif" alt="bath TUI demo" />
+</p>
+
+<p align="center">
+  <img src="assets/bath-cli.gif" alt="bath CLI and encrypted secrets demo" />
 </p>
 
 ## Features
@@ -24,6 +28,8 @@
 - **Profiles as text**: edit a profile like a `.env` file; list vars take one value per indented line
 - **Export for shell eval**: print `export ...` statements for the selected profile
 - **Modes**: prepend/append/replace behavior per variable
+- **Scriptable CLI**: `list`, `show`, `set`, `unset` and `rm` edit profiles without the TUI
+- **Encrypted secrets**: values set with `--secret` are encrypted with [age](https://age-encryption.org); on macOS the key can live in the Secure Enclave and unlock with Touch ID
 - **Known-var catalog**: ~220 env vars plus ~30 name patterns from AWS, Postgres, MySQL, Docker, Kubernetes, Go, Rust, Python, Node, Java, Terraform, GCP, Azure, Git and more, with their kind and separator filled in; extend it with your own
 - **Highlighting and checks**: names, values, separators and `export` lines are colored with the active theme; errors are marked per line and block saving
 - **Crash-safe terminal**: raw mode and the alternate screen are always restored, even on errors or panics
@@ -114,7 +120,7 @@ group = "acme"
 
 - **Demo**
 
-The README includes a GIF (`assets/bath.gif`) showing the TUI in action.
+The README includes two GIFs: `assets/bath.gif` shows the TUI, `assets/bath-cli.gif` the CLI and encrypted secrets.
 
 - **Export a profile**:
 
@@ -151,6 +157,33 @@ bath rm aws
 ```
 
 Values are exported inside double quotes, so a single-quoted `$VAR` is stored as is and expands when you `eval` the export.
+
+## Secrets
+
+Values set with `--secret` are stored encrypted. `show`, `list` and the TUI print them as `••••`; only `export` decrypts them.
+
+```bash
+brew install age-plugin-se                 # macOS: Secure Enclave keys for age
+bath encryption init                       # creates ~/.config/bath/identity.txt, unlocked by Touch ID
+bath set aws --secret AWS_SECRET_ACCESS_KEY # asks for the value without echoing it
+eval "$(bath export aws -m replace)"       # one Touch ID prompt per export
+```
+
+Use `-m replace` for credentials: the default `prepend` joins a new value with the one already in the shell.
+
+- `bath encryption init --identity <file>` uses an existing age identity instead: a plain `age-keygen` key, or any plugin identity such as `age-plugin-yubikey`. The recipients come from its `# public key:` lines.
+- The setting lives in `~/.config/bath/config.toml`:
+
+```toml
+[encryption]
+backend = "age"
+identity = "~/.config/bath/identity.txt"
+recipients = ["age1se1..."]
+```
+
+- All secrets of a profile are encrypted together, so an export asks for Touch ID once. Adding a secret to a profile that already has some decrypts the existing ones first, which also asks.
+- The Secure Enclave key cannot leave the Mac it was created on. To use the same profiles on another machine, add that machine's recipient to `recipients` and set the secrets again.
+- Profiles with secrets need bath 0.10 or later.
 
 ## Data storage
 

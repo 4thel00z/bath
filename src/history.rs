@@ -272,6 +272,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn def_change_leaves_secret_entries_alone() {
+        let secret = Entry::Secret {
+            name: "TOKEN".into(),
+        };
+        let profiles = vec![profile("work", vec![secret.clone()])];
+        let change = Change::plan(
+            Some(def("TOKEN", VarKind::Scalar, "")),
+            Some(def("TOKEN", VarKind::List, ",")),
+            &profiles,
+            0,
+        );
+        assert!(change.profiles.is_empty());
+        assert_eq!(
+            replace_var(&profiles[0].entries, "TOKEN", &[]),
+            vec![secret]
+        );
+    }
+
     fn profile(name: &str, entries: Vec<Entry>) -> EnvProfile {
         EnvProfile {
             name: name.into(),

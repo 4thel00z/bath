@@ -708,11 +708,17 @@ impl AppState {
         let Some(source) = self.profiles.get(index) else {
             return Ok(false);
         };
+        let source_name = source.name.clone();
         let copy = EnvProfile {
             name: name.trim().to_string(),
             entries: source.entries.clone(),
         };
-        self.add_profile(copy)
+        let copy_name = copy.name.clone();
+        if !self.add_profile(copy)? {
+            return Ok(false);
+        }
+        db::copy_secrets(&self.conn, &source_name, &copy_name)?;
+        Ok(true)
     }
 
     /// Delete the profile at `index`. Returns Ok(false) when nothing was
@@ -1063,6 +1069,33 @@ pub mod tests {
         assert_eq!(names, vec!["GOPATH", "PGHOST", "X"]);
         assert!(!app.env.lines().iter().any(|l| l.contains('[')));
         assert!(!app.env.is_modified());
+        Ok(())
+    }
+
+    #[test]
+    fn env_save_keeps_secret_entries_shown_masked() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        let secret = Entry::Secret {
+            name: "TOKEN".into(),
+        };
+        app.profiles[0].entries = vec![secret.clone()];
+        db::save_profile(&app.conn, &app.profiles[0])?;
+        app.load_env();
+        assert!(app.env.lines()[0].ends_with(crate::config::SECRET_MASK));
+        type_text(&mut app, "REGION = eu\n");
+        assert!(matches!(app.save_env()?, SaveOutcome::Saved(_)));
+        let saved = db::load_profile(&app.conn, "work")?;
+        assert_eq!(saved.entries.len(), 2);
+        assert_eq!(saved.entries[1], secret);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_profile_copies_encrypted_secrets() -> Result<()> {
+        let mut app = test_app(&["work"]);
+        db::save_secrets(&app.conn, "work", b"blob")?;
+        assert!(app.duplicate_profile(0, "copy")?);
+        assert_eq!(db::load_secrets(&app.conn, "copy")?, Some(b"blob".to_vec()));
         Ok(())
     }
 
