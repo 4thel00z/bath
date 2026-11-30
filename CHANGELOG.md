@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/4thel00z/bath/compare/v0.9.0...v0.10.0) - 2026-11-30
+
+### Added
+
+- *(secrets)* age-encrypted secrets with Touch ID unlock
+
+### Other
+
+- add a Claude Code skill for bath
+
 ## [0.9.0](https://github.com/4thel00z/bath/compare/v0.8.0...v0.9.0) - 2026-11-30
 
 ### Added
