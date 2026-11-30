@@ -10,6 +10,7 @@ mod envfile;
 mod export;
 mod history;
 mod listfiles;
+mod profiles;
 mod tui;
 mod tui_app;
 
@@ -36,6 +37,24 @@ enum Commands {
         )]
         mode: String,
     },
+    /// List profile names
+    List,
+    /// Print a profile's variables
+    Show { profile: String },
+    /// Set variables in a profile, creating it if needed. `$VAR` in a value expands at eval time.
+    Set {
+        profile: String,
+        #[arg(required = true, value_name = "NAME=VALUE")]
+        assignments: Vec<String>,
+    },
+    /// Remove variables from a profile
+    Unset {
+        profile: String,
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
+    },
+    /// Delete a profile
+    Rm { profile: String },
 }
 
 fn main() -> Result<()> {
@@ -56,6 +75,14 @@ fn main() -> Result<()> {
                 export::interactive_export(op_mode)?;
             }
         }
+        Some(Commands::List) => profiles::list()?,
+        Some(Commands::Show { profile }) => profiles::show(&profile)?,
+        Some(Commands::Set {
+            profile,
+            assignments,
+        }) => profiles::set(&profile, &assignments)?,
+        Some(Commands::Unset { profile, names }) => profiles::unset(&profile, &names)?,
+        Some(Commands::Rm { profile }) => profiles::remove(&profile)?,
         None => {
             // If no subcommand is provided, run the interactive TUI.
             tui_app::run()?;

@@ -448,7 +448,7 @@ fn same_kind(entry: &Entry, def: &CustomVarDef) -> bool {
     kind == def.kind && (kind == VarKind::Scalar || separator == def.separator)
 }
 
-fn new_entry(def: &CustomVarDef, value: String) -> Entry {
+pub fn new_entry(def: &CustomVarDef, value: String) -> Entry {
     if let Some(e) = builtin_entry(&def.name, value.clone()) {
         return e;
     }
