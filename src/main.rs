@@ -42,7 +42,12 @@ enum Commands {
     /// List profile names
     List,
     /// Print a profile's variables
-    Show { profile: String },
+    Show {
+        profile: String,
+        /// Decrypt and print the secrets instead of ••••
+        #[arg(long)]
+        reveal: bool,
+    },
     /// Set variables in a profile, creating it if needed. `$VAR` in a value expands at eval time.
     Set {
         profile: String,
@@ -95,7 +100,7 @@ fn main() -> Result<()> {
             }
         }
         Some(Commands::List) => profiles::list()?,
-        Some(Commands::Show { profile }) => profiles::show(&profile)?,
+        Some(Commands::Show { profile, reveal }) => profiles::show(&profile, reveal)?,
         Some(Commands::Set {
             profile,
             secret: false,

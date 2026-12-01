@@ -2,6 +2,7 @@
 //! on indented lines. Parsing, formatting and conversion to entries.
 
 use crate::config::{CustomVarDef, Entry, PathEntry, VarKind, SECRET_MASK};
+use crate::secrets::Secrets;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -377,8 +378,21 @@ pub fn group_entries(entries: &[Entry]) -> Vec<(String, Vec<Entry>)> {
     groups
 }
 
-/// Render entries as buffer lines.
+/// Render entries as buffer lines, secrets masked.
 pub fn format(entries: &[Entry], resolve: impl Fn(&str) -> Option<CustomVarDef>) -> Vec<String> {
+    format_revealed(entries, &Secrets::new(), resolve)
+}
+
+/// Render entries as buffer lines, showing the secrets found in `secrets`.
+pub fn format_revealed(
+    entries: &[Entry],
+    secrets: &Secrets,
+    resolve: impl Fn(&str) -> Option<CustomVarDef>,
+) -> Vec<String> {
+    let value = |e: &Entry| match e {
+        Entry::Secret { name } => secrets.get(name).cloned().unwrap_or_else(|| entry_value(e)),
+        _ => entry_value(e),
+    };
     let groups = group_entries(entries);
     let heads: Vec<String> = groups
         .iter()
@@ -387,7 +401,7 @@ pub fn format(entries: &[Entry], resolve: impl Fn(&str) -> Option<CustomVarDef>)
     let width = heads.iter().map(|h| h.len()).max().unwrap_or(0).max(12) + 1;
     let mut lines = Vec::new();
     for ((_, list), head) in groups.iter().zip(heads) {
-        let mut values = list.iter().map(entry_value);
+        let mut values = list.iter().map(value);
         let first = values.next().unwrap_or_default();
         lines.push(format!("{head:<width$}= {first}"));
         lines.extend(values.map(|v| format!("{:width$}  {v}", "")));
@@ -438,6 +452,29 @@ pub fn build_entries(vars: &[ParsedVar], existing: &[Entry]) -> Vec<Entry> {
         }
     }
     out
+}
+
+/// Turn the plain entries of the vars in `names` back into secrets.
+/// Returns the entries and the values they held.
+pub fn keep_secrets(entries: Vec<Entry>, names: &[String]) -> (Vec<Entry>, Secrets) {
+    let mut values = Secrets::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        let name = entry.var_name().into_owned();
+        if matches!(entry, Entry::Secret { .. }) || !names.contains(&name) {
+            out.push(entry);
+            continue;
+        }
+        let value = entry_value(&entry);
+        if let Some(joined) = values.get_mut(&name) {
+            joined.push_str(&entry.separator());
+            joined.push_str(&value);
+            continue;
+        }
+        values.insert(name.clone(), value);
+        out.push(Entry::Secret { name });
+    }
+    (out, values)
 }
 
 fn same_kind(entry: &Entry, def: &CustomVarDef) -> bool {
@@ -729,5 +766,28 @@ mod tests {
         assert_eq!(classify("   x"), LineKind::Continuation { indent: 3 });
         assert_eq!(classify("#c"), LineKind::Comment);
         assert_eq!(classify("  "), LineKind::Blank);
+    }
+
+    #[test]
+    fn keep_secrets_turns_plain_entries_of_secret_names_back_into_secrets() {
+        let entries = vec![
+            Entry::CustomScalar {
+                name: "TOKEN".to_string(),
+                value: "v".to_string(),
+            },
+            Entry::CustomScalar {
+                name: "REGION".to_string(),
+                value: "eu".to_string(),
+            },
+        ];
+        let (out, values) = keep_secrets(entries, &["TOKEN".to_string()]);
+        assert_eq!(
+            out[0],
+            Entry::Secret {
+                name: "TOKEN".to_string()
+            }
+        );
+        assert_eq!(values["TOKEN"], "v");
+        assert!(matches!(out[1], Entry::CustomScalar { .. }));
     }
 }

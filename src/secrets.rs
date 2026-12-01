@@ -26,31 +26,18 @@ pub fn secret_names(profile: &EnvProfile) -> Vec<String> {
         .collect()
 }
 
-/// `profile` with every secret entry replaced by its plaintext value.
-pub fn reveal(profile: &EnvProfile, secrets: &Secrets) -> Result<EnvProfile> {
-    let entries = profile
-        .entries
-        .iter()
-        .map(|e| {
-            let Entry::Secret { name } = e else {
-                return Ok(e.clone());
-            };
-            let Some(value) = secrets.get(name) else {
-                bail!(
-                    "secret {name} of profile {} has no stored value",
-                    profile.name
-                );
-            };
-            Ok(Entry::CustomScalar {
-                name: name.clone(),
-                value: value.clone(),
-            })
-        })
-        .collect::<Result<_>>()?;
-    Ok(EnvProfile {
-        name: profile.name.clone(),
-        entries,
-    })
+/// Fails when a secret entry of `profile` has no value in `secrets`.
+pub fn ensure_stored(profile: &EnvProfile, secrets: &Secrets) -> Result<()> {
+    let Some(name) = secret_names(profile)
+        .into_iter()
+        .find(|n| !secrets.contains_key(n))
+    else {
+        return Ok(());
+    };
+    bail!(
+        "secret {name} of profile {} has no stored value",
+        profile.name
+    )
 }
 
 /// The stored secrets of `profile`, decrypting only when it has any.
@@ -61,13 +48,19 @@ pub fn load(conn: &Connection, profile: &str, backend: &dyn Backend) -> Result<S
     open(backend, &ciphertext)
 }
 
-/// `profile` ready for export; prompts the backend only when it holds secrets.
-pub fn revealed(conn: &Connection, profile: &EnvProfile) -> Result<EnvProfile> {
+/// The decrypted secrets of `profile`; prompts the backend only when it holds secrets.
+pub fn unlocked(
+    conn: &Connection,
+    profile: &EnvProfile,
+    backend: impl FnOnce() -> Result<Box<dyn Backend>>,
+) -> Result<Secrets> {
     if secret_names(profile).is_empty() {
-        return Ok(profile.clone());
+        return Ok(Secrets::new());
     }
-    let backend = crate::encryption::configured()?;
-    reveal(profile, &load(conn, &profile.name, backend.as_ref())?)
+    let backend = backend()?;
+    let secrets = load(conn, &profile.name, backend.as_ref())?;
+    ensure_stored(profile, &secrets)?;
+    Ok(secrets)
 }
 
 /// Drop values no secret entry refers to any more.
@@ -107,22 +100,14 @@ mod tests {
     }
 
     #[test]
-    fn reveal_substitutes_secret_values_in_place() -> Result<()> {
+    fn ensure_stored_accepts_complete_secrets() -> Result<()> {
         let secrets = Secrets::from([("TOKEN".to_string(), "s3cret".to_string())]);
-        let out = reveal(&profile(), &secrets)?;
-        assert_eq!(
-            out.entries[1],
-            Entry::CustomScalar {
-                name: "TOKEN".to_string(),
-                value: "s3cret".to_string()
-            }
-        );
-        Ok(())
+        ensure_stored(&profile(), &secrets)
     }
 
     #[test]
-    fn reveal_fails_when_a_value_is_missing() {
-        assert!(reveal(&profile(), &Secrets::new()).is_err());
+    fn ensure_stored_fails_when_a_value_is_missing() {
+        assert!(ensure_stored(&profile(), &Secrets::new()).is_err());
     }
 
     #[test]

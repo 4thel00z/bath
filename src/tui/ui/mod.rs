@@ -527,6 +527,7 @@ fn help_lines(app: &AppState) -> Vec<Spans<'static>> {
         row("Alt+1 … Alt+6", "jump to a tab"),
         row("Ctrl+P", "commands"),
         row("Ctrl+S", "save the env tab"),
+        row("Ctrl+R", "show / hide secrets (asks for Touch ID)"),
         row("Ctrl+Q / Ctrl+C", "quit (asks when something is unsaved)"),
         Spans::from(""),
         heading("Editing env"),
@@ -586,11 +587,13 @@ fn draw_help<B: Backend>(f: &mut Frame<B>, area: Rect, app: &mut AppState) {
 
 fn hints(app: &AppState) -> &'static str {
     match app.tab {
-        Tab::Env => "Ctrl+S save · Esc Esc discard · Ctrl+L library · Ctrl+P commands",
+        Tab::Env => {
+            "Ctrl+S save · Esc Esc discard · Ctrl+R secrets · Ctrl+L library · Ctrl+P commands"
+        }
         Tab::Profiles => "Enter use · a add · e rename · y duplicate · d delete · / filter",
         Tab::Library => "a add · e edit · d delete · y copy · / filter",
         Tab::Defs => defs_hint(app.defs_focus),
-        Tab::Export => "m mode · y copy · j/k scroll",
+        Tab::Export => "m mode · y copy · Ctrl+R secrets · j/k scroll",
         Tab::Help => "j/k scroll · Ctrl+P commands",
     }
 }

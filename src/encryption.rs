@@ -120,11 +120,15 @@ pub fn backend(section: &EncryptionSection) -> Result<Box<dyn Backend>> {
 
 /// The backend from config.toml.
 pub fn configured() -> Result<Box<dyn Backend>> {
-    let config = crate::tui::theme::load_config()?;
-    let Some(section) = config.encryption else {
+    require(crate::tui::theme::load_config()?.encryption.as_ref())
+}
+
+/// The backend of `section`, or an error telling how to set one up.
+pub fn require(section: Option<&EncryptionSection>) -> Result<Box<dyn Backend>> {
+    let Some(section) = section else {
         bail!("encryption is not set up; run `bath encryption init`");
     };
-    backend(&section)
+    backend(section)
 }
 
 /// Recipients listed as `# public key: <recipient>` in an identity file.
@@ -180,9 +184,19 @@ pub fn init(identity: &Path) -> Result<EncryptionSection> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use age::secrecy::ExposeSecret;
+
+    /// An age section with a fresh x25519 identity stored in `dir`.
+    pub fn x25519_section(dir: &Path) -> Result<EncryptionSection> {
+        let backend = x25519_backend(dir)?;
+        Ok(EncryptionSection {
+            backend: "age".to_string(),
+            recipients: backend.recipients,
+            identity: backend.identity.to_string_lossy().into_owned(),
+        })
+    }
 
     fn x25519_backend(dir: &Path) -> Result<AgeBackend> {
         let identity = age::x25519::Identity::generate();

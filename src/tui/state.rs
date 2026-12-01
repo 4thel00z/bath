@@ -3,9 +3,10 @@ use crate::catalog::Catalog;
 use crate::config::{CatalogItem, CustomVarDef, EnvProfile, VarKind};
 use crate::db;
 use crate::envfile::{self, Parsed};
-use crate::export::{generate_full_export, OperationMode};
+use crate::export::{generate_export, OperationMode};
 use crate::history::{self, Change};
 use crate::listfiles;
+use crate::secrets::{self, Secrets};
 use crate::tui::buffer::TextBuffer;
 use crate::tui::draft::{DefDraft, DefField, DefsFocus};
 use crate::tui::theme::{BathConfig, Theme};
@@ -159,6 +160,10 @@ pub struct AppState {
     pub pending_undo: Option<Change>,
     pub export_mode: OperationMode,
     pub scroll: u16,
+    /// Decrypted secrets of the named profile while they are shown.
+    pub revealed: Option<(String, Secrets)>,
+    /// Repaint the whole screen next frame; age plugins may print over it.
+    pub redraw: bool,
 
     pub overlay: Option<Overlay>,
     pub completion: Option<Completion>,
@@ -217,6 +222,8 @@ impl AppState {
             pending_undo: None,
             export_mode: OperationMode::Prepend,
             scroll: 0,
+            revealed: None,
+            redraw: false,
             overlay: None,
             completion: None,
             discard_armed: false,
@@ -289,9 +296,88 @@ impl AppState {
     }
 
     pub fn load_env(&mut self) {
-        let lines = envfile::format(&self.active_profile().entries, |n| self.resolve(n));
+        let name = &self.active_profile().name;
+        if self.revealed.as_ref().is_some_and(|(p, _)| p != name) {
+            self.revealed = None;
+        }
+        let secrets = self.revealed_secrets();
+        let lines = envfile::format_revealed(&self.active_profile().entries, &secrets, |n| {
+            self.resolve(n)
+        });
         self.env.reset(lines);
         self.completion = None;
+    }
+
+    /// The shown secrets of the active profile; empty while they are hidden.
+    pub fn revealed_secrets(&self) -> Secrets {
+        self.revealed
+            .as_ref()
+            .filter(|(p, _)| *p == self.active_profile().name)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default()
+    }
+
+    fn encryption(&self) -> Result<Box<dyn crate::encryption::Backend>> {
+        crate::encryption::require(self.config.encryption.as_ref())
+    }
+
+    /// Show or hide the active profile's secrets; decrypting asks the backend (Touch ID).
+    pub fn toggle_secrets(&mut self) -> String {
+        let profile = self.active_profile().clone();
+        if self.env.is_modified() {
+            return "save or discard your changes first (Ctrl+S / Esc Esc)".to_string();
+        }
+        if self.revealed.take().is_some() {
+            self.load_env();
+            return "secrets hidden".to_string();
+        }
+        let count = secrets::secret_names(&profile).len();
+        if count == 0 {
+            return format!("{} has no secrets", profile.name);
+        }
+        self.redraw = true;
+        let secrets = match secrets::unlocked(&self.conn, &profile, || self.encryption()) {
+            Ok(secrets) => secrets,
+            Err(e) => return format!("could not decrypt: {e:#}"),
+        };
+        self.revealed = Some((profile.name.clone(), secrets));
+        self.load_env();
+        format!("{count} secrets shown")
+    }
+
+    /// Store the profile with its edited secrets encrypted again.
+    fn save_with_secrets(&mut self, profile: EnvProfile, changed: Secrets) -> Result<()> {
+        let backend = self.encryption()?;
+        self.redraw = true;
+        let mut stored = match &self.revealed {
+            Some((name, shown)) if *name == profile.name => shown.clone(),
+            _ => secrets::load(&self.conn, &profile.name, backend.as_ref())?,
+        };
+        stored.extend(changed);
+        secrets::prune(&mut stored, &profile);
+        let ciphertext = secrets::seal(backend.as_ref(), &stored)?;
+        let tx = self.conn.unchecked_transaction()?;
+        db::save_profile(&tx, &profile)?;
+        db::save_secrets(&tx, &profile.name, &ciphertext)?;
+        tx.commit()?;
+        if self.revealed.is_some() {
+            self.revealed = Some((profile.name.clone(), stored));
+        }
+        self.profiles[self.active_profile_index] = profile;
+        Ok(())
+    }
+
+    /// Entries of the env buffer, with former secrets kept secret, and their edited values.
+    fn env_entries(&self, parsed: &Parsed) -> (Vec<crate::config::Entry>, Secrets) {
+        let profile = self.active_profile();
+        let entries = envfile::build_entries(&parsed.vars, &profile.entries);
+        let (entries, values) = envfile::keep_secrets(entries, &secrets::secret_names(profile));
+        let shown = self.revealed_secrets();
+        let changed = values
+            .into_iter()
+            .filter(|(k, v)| shown.get(k) != Some(v))
+            .collect();
+        (entries, changed)
     }
 
     pub fn parse_env(&self) -> Parsed {
@@ -346,11 +432,29 @@ impl AppState {
             db::save_custom_var_def(&self.conn, def)?;
         }
         self.refresh_defs()?;
-        let entries = envfile::build_entries(&parsed.vars, &self.active_profile().entries);
-        let profile = &mut self.profiles[self.active_profile_index];
-        profile.entries = entries;
-        db::save_profile(&self.conn, profile)?;
-        let name = profile.name.clone();
+        let (entries, changed) = self.env_entries(&parsed);
+        let name = self.active_profile().name.clone();
+        let profile = EnvProfile {
+            name: name.clone(),
+            entries,
+        };
+        if !changed.is_empty() {
+            if let Err(e) = self.save_with_secrets(profile, changed) {
+                return Ok(SaveOutcome::Blocked(format!(
+                    "not saved, could not encrypt: {e:#}"
+                )));
+            }
+            self.load_env();
+            return Ok(SaveOutcome::Saved(format!(
+                "saved {name}: {} vars",
+                parsed.vars.len()
+            )));
+        }
+        db::save_profile(&self.conn, &profile)?;
+        if secrets::secret_names(&profile).is_empty() {
+            db::delete_secrets(&self.conn, &name)?;
+        }
+        self.profiles[self.active_profile_index] = profile;
         self.load_env();
         Ok(SaveOutcome::Saved(format!(
             "saved {name}: {} vars",
@@ -764,7 +868,11 @@ impl AppState {
     }
 
     pub fn export_text(&self) -> String {
-        generate_full_export(self.active_profile(), self.export_mode)
+        generate_export(
+            self.active_profile(),
+            &self.revealed_secrets(),
+            self.export_mode,
+        )
     }
 
     /// Export lines removed and added by the unsaved env buffer, when it parses.
@@ -776,12 +884,15 @@ impl AppState {
         if parsed.has_errors() {
             return None;
         }
+        let (entries, changed) = self.env_entries(&parsed);
         let draft = EnvProfile {
             name: self.active_profile().name.clone(),
-            entries: envfile::build_entries(&parsed.vars, &self.active_profile().entries),
+            entries,
         };
+        let mut shown = self.revealed_secrets();
+        shown.extend(changed);
         let before = self.export_text();
-        let after = generate_full_export(&draft, self.export_mode);
+        let after = generate_export(&draft, &shown, self.export_mode);
         let before: Vec<String> = before.lines().map(str::to_string).collect();
         let after: Vec<String> = after.lines().map(str::to_string).collect();
         let removed = before
@@ -1087,6 +1198,128 @@ pub mod tests {
         let saved = db::load_profile(&app.conn, "work")?;
         assert_eq!(saved.entries.len(), 2);
         assert_eq!(saved.entries[1], secret);
+        Ok(())
+    }
+
+    fn secret_app(names: &[&str], dir: &str) -> Result<AppState> {
+        let mut app = test_app(names);
+        let section =
+            crate::encryption::tests::x25519_section(&crate::encryption::tests::temp_dir(dir)?)?;
+        app.config.encryption = Some(section);
+        app.profiles[0].entries = vec![
+            Entry::CustomScalar {
+                name: "REGION".into(),
+                value: "eu".into(),
+            },
+            Entry::Secret {
+                name: "TOKEN".into(),
+            },
+            Entry::Secret {
+                name: "OTHER".into(),
+            },
+        ];
+        db::save_profile(&app.conn, &app.profiles[0])?;
+        let stored = Secrets::from([
+            ("TOKEN".to_string(), "old".to_string()),
+            ("OTHER".to_string(), "keep".to_string()),
+        ]);
+        let ciphertext = secrets::seal(app.encryption()?.as_ref(), &stored)?;
+        db::save_secrets(&app.conn, names[0], &ciphertext)?;
+        app.load_env();
+        Ok(app)
+    }
+
+    fn stored_secrets(app: &AppState, profile: &str) -> Result<Secrets> {
+        secrets::load(&app.conn, profile, app.encryption()?.as_ref())
+    }
+
+    fn replace_line(app: &mut AppState, row: usize, text: &str) {
+        app.env.goto(row);
+        app.env.delete_line();
+        app.env.goto(row);
+        app.env.insert_str(text);
+    }
+
+    #[test]
+    fn toggle_secrets_shows_values_then_masks_them() -> Result<()> {
+        let mut app = secret_app(&["work"], "toggle")?;
+        assert!(app.env.lines()[1].ends_with(crate::config::SECRET_MASK));
+        app.toggle_secrets();
+        assert!(app.env.lines()[1].ends_with("= old"));
+        assert!(app.export_text().contains("export TOKEN=\"old"));
+        app.toggle_secrets();
+        assert!(app.env.lines()[1].ends_with(crate::config::SECRET_MASK));
+        assert!(!app.export_text().contains("old"));
+        Ok(())
+    }
+
+    #[test]
+    fn toggle_secrets_refuses_while_buffer_is_modified() -> Result<()> {
+        let mut app = secret_app(&["work"], "modified")?;
+        type_text(&mut app, "X = 1\n");
+        assert!(app.toggle_secrets().contains("save or discard"));
+        assert!(app.revealed.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn switching_profiles_hides_secrets() -> Result<()> {
+        let mut app = secret_app(&["work", "home"], "switch")?;
+        app.toggle_secrets();
+        app.use_profile(1);
+        app.use_profile(0);
+        assert!(app.revealed.is_none());
+        assert!(app.env.lines()[1].ends_with(crate::config::SECRET_MASK));
+        Ok(())
+    }
+
+    #[test]
+    fn editing_a_revealed_secret_saves_it_encrypted() -> Result<()> {
+        let mut app = secret_app(&["work"], "edit-revealed")?;
+        app.toggle_secrets();
+        replace_line(&mut app, 1, "TOKEN = new$x\n");
+        assert!(matches!(app.save_env()?, SaveOutcome::Saved(_)));
+        let saved = db::load_profile(&app.conn, "work")?;
+        assert_eq!(
+            saved.entries[1],
+            Entry::Secret {
+                name: "TOKEN".into()
+            }
+        );
+        let stored = stored_secrets(&app, "work")?;
+        assert_eq!(stored["TOKEN"], "new$x");
+        assert_eq!(stored["OTHER"], "keep");
+        assert!(app.env.lines()[1].ends_with("= new$x"));
+        Ok(())
+    }
+
+    #[test]
+    fn editing_a_masked_secret_keeps_it_secret() -> Result<()> {
+        let mut app = secret_app(&["work"], "edit-masked")?;
+        replace_line(&mut app, 1, "TOKEN = typed\n");
+        assert!(matches!(app.save_env()?, SaveOutcome::Saved(_)));
+        let saved = db::load_profile(&app.conn, "work")?;
+        assert_eq!(
+            saved.entries[1],
+            Entry::Secret {
+                name: "TOKEN".into()
+            }
+        );
+        let stored = stored_secrets(&app, "work")?;
+        assert_eq!(stored["TOKEN"], "typed");
+        assert_eq!(stored["OTHER"], "keep");
+        assert!(app.env.lines()[1].ends_with(crate::config::SECRET_MASK));
+        Ok(())
+    }
+
+    #[test]
+    fn saving_revealed_secrets_unchanged_does_not_reencrypt() -> Result<()> {
+        let mut app = secret_app(&["work"], "unchanged")?;
+        let before = db::load_secrets(&app.conn, "work")?;
+        app.toggle_secrets();
+        type_text(&mut app, "X = 1\n");
+        assert!(matches!(app.save_env()?, SaveOutcome::Saved(_)));
+        assert_eq!(db::load_secrets(&app.conn, "work")?, before);
         Ok(())
     }
 

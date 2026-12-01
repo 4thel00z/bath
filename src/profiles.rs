@@ -138,11 +138,15 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
-pub fn show(name: &str) -> Result<()> {
+pub fn show(name: &str, reveal: bool) -> Result<()> {
     let conn = db::establish_connection()?;
     let profile = existing_profile(&conn, name)?;
     let defs = var_defs(&conn)?;
-    envfile::format(&profile.entries, |n| {
+    let shown = match reveal {
+        true => secrets::unlocked(&conn, &profile, encryption::configured)?,
+        false => Secrets::new(),
+    };
+    envfile::format_revealed(&profile.entries, &shown, |n| {
         defs.iter().find(|d| d.name == n).cloned()
     })
     .iter()
@@ -242,10 +246,7 @@ mod tests {
         );
         assert_eq!(stored.get("KEY").map(String::as_str), Some("s3cret"));
         assert_eq!(
-            generate_full_export(
-                &secrets::reveal(&profile, &stored).unwrap(),
-                OperationMode::Replace
-            ),
+            crate::export::generate_export(&profile, &stored, OperationMode::Replace),
             "export A=\"1\";\nexport KEY=\"s3cret\";\nexport C=\"3\";"
         );
     }

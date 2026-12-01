@@ -69,6 +69,7 @@ ACME [list ','] = a,b
   - Typing a name suggests builtin, your own and catalog vars; **`Tab`** inserts `NAME = `. Catalog vars keep their kind and separator.
   - `[list ',']` or `[single]` after a new name sets its kind; it is saved as a def and removed from the text.
   - **`Enter`** continues a list at the value column; **`Enter`** on an empty indented line ends the list.
+  - **`Ctrl+R`** (or the `reveal` command) shows the profile's secrets after one Touch ID prompt; a second press hides them. A revealed secret you edit is encrypted again on save; switching profiles hides them.
   - **`Esc Esc`** discards unsaved changes, **`Ctrl+Z`** undoes, **`Ctrl+K`** / **`Ctrl+D`** delete / duplicate a line, **`Alt+↑`/`Alt+↓`** move it, **`Ctrl+L`** inserts a library value.
   - Saving with errors does not write anything and jumps to the first bad line.
 
@@ -84,7 +85,7 @@ ACME [list ','] = a,b
 - **Commands** (`Ctrl+P`; aliases separated by `/`)
   - `add-var`/`new-var`/`av`, `add-item`/`new-item`/`ai`, `add-def`/`new-def`/`ad`, `add-profile`/`new-profile`/`ap`
   - `rm`/`del` `[VAR]`: remove a var from the env file, or the selected value, def or profile
-  - `use`/`switch <profile>`, `dup`, `rename`, `save`/`w`, `theme <name>`, `q`/`quit`/`exit`
+  - `use`/`switch <profile>`, `dup`, `rename`, `save`/`w`, `reveal`/`hide`/`secrets`, `theme <name>`, `q`/`quit`/`exit`
   - `env`, `profiles`, `library`/`lib`/`items`, `defs`, `export`, `help`
 
 - **Theming**
@@ -160,16 +161,19 @@ Values are exported inside double quotes, so a single-quoted `$VAR` is stored as
 
 ## Secrets
 
-Values set with `--secret` are stored encrypted. `show`, `list` and the TUI print them as `••••`; only `export` decrypts them.
+Values set with `--secret` are stored encrypted. `show`, `list` and the TUI print them as `••••`; `export`, `show --reveal` and `Ctrl+R` in the TUI decrypt them.
 
 ```bash
 brew install age-plugin-se                 # macOS: Secure Enclave keys for age
 bath encryption init                       # creates ~/.config/bath/identity.txt, unlocked by Touch ID
 bath set aws --secret AWS_SECRET_ACCESS_KEY # asks for the value without echoing it
 eval "$(bath export aws -m replace)"       # one Touch ID prompt per export
+bath show aws --reveal                     # print the decrypted values
 ```
 
-Use `-m replace` for credentials: the default `prepend` joins a new value with the one already in the shell.
+Use `-m replace` for credentials: the default `prepend` joins a new value with the one already in the shell. Secrets are exported literally: `$`, backticks and `\` in a password are escaped, unlike plain values.
+
+- In the TUI env tab a var that was a secret stays one: editing its value, revealed or over the `••••`, saves the new value encrypted. To make it a plain value again, use `bath set <profile> NAME=value`.
 
 - `bath encryption init --identity <file>` uses an existing age identity instead: a plain `age-keygen` key, or any plugin identity such as `age-plugin-yubikey`. The recipients come from its `# public key:` lines.
 - The setting lives in `~/.config/bath/config.toml`:
