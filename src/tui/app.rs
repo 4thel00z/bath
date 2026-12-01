@@ -61,6 +61,9 @@ pub fn run() -> Result<()> {
 fn run_event_loop(terminal: &mut Tui) -> Result<()> {
     let mut app = AppState::new()?;
     loop {
+        if std::mem::take(&mut app.redraw) {
+            terminal.clear()?;
+        }
         terminal.draw(|f| ui::draw(f, &mut app))?;
         let Some(event) = util::next_input(std::time::Duration::from_millis(200))? else {
             continue;

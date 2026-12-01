@@ -17,6 +17,7 @@ pub enum Command {
     Rename,
     Save,
     Theme,
+    Secrets,
     Quit,
 }
 
@@ -101,6 +102,11 @@ pub const COMMANDS: &[Spec] = &[
         names: &["save", "w"],
         command: Command::Save,
         help: "save the current tab",
+    },
+    Spec {
+        names: &["reveal", "hide", "secrets"],
+        command: Command::Secrets,
+        help: "show / hide the profile's secrets (Ctrl+R)",
     },
     Spec {
         names: &["theme"],
@@ -268,6 +274,7 @@ pub fn execute(app: &mut AppState, line: &str) -> Result<Action> {
         Command::Rename => input::open_profile_prompt(app, false),
         Command::Save => input::save_tab(app, app.tab)?,
         Command::Theme => theme(app, arg)?,
+        Command::Secrets => app.status = app.toggle_secrets(),
         Command::Quit => return Ok(input::request_quit(app)),
     }
     Ok(Action::None)

@@ -46,6 +46,10 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> Result<Action> {
         save_tab(app, app.tab)?;
         return Ok(Action::None);
     }
+    if ctrl_char(&key, 'r') {
+        app.status = app.toggle_secrets();
+        return Ok(Action::None);
+    }
     if let (true, KeyCode::Char(c)) = (alt(&key), key.code) {
         if let Some(tab) = Tab::from_digit(c) {
             switch_tab(app, tab);

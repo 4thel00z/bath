@@ -2,6 +2,7 @@
 
 use crate::config::{Entry, EnvProfile, SECRET_MASK};
 use crate::db;
+use crate::secrets::Secrets;
 use anyhow::Result;
 use std::collections::HashMap;
 
@@ -28,8 +29,24 @@ fn shell_double_quote_literal(s: &str) -> String {
     out
 }
 
-fn export_assignment(var_name: &str, value: &str, sep: &str, mode: OperationMode) -> String {
-    let escaped_value = shell_double_quote_literal(value);
+/// Escape for inside double quotes so the shell expands nothing: secrets are taken literally.
+fn shell_double_quote_secret(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn export_assignment(
+    var_name: &str,
+    escaped_value: &str,
+    sep: &str,
+    mode: OperationMode,
+) -> String {
     match mode {
         OperationMode::Prepend => {
             // Only insert the separator + existing var if it is non-empty:
@@ -83,7 +100,12 @@ fn generate_export_line(entry: &Entry, mode: OperationMode) -> String {
     let var_name = entry.var_name();
     let value = entry_value(entry);
     let sep = entry.separator();
-    export_assignment(var_name.as_ref(), &value, sep.as_ref(), mode)
+    export_assignment(
+        var_name.as_ref(),
+        &shell_double_quote_literal(&value),
+        sep.as_ref(),
+        mode,
+    )
 }
 
 /// Resolves the separator used to join a var's parts into its final value:
@@ -100,8 +122,13 @@ pub fn join_separator(parts: &[Entry], fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Generates the full export commands for a given profile.
+/// Generates the full export commands for a given profile; secrets print masked.
 pub fn generate_full_export(profile: &EnvProfile, mode: OperationMode) -> String {
+    generate_export(profile, &Secrets::new(), mode)
+}
+
+/// The export commands with secret values taken from `secrets`; missing ones print masked.
+pub fn generate_export(profile: &EnvProfile, secrets: &Secrets, mode: OperationMode) -> String {
     // One export line per variable, with parts joined in the order they were added.
     //
     // This keeps editing at the parts level in storage/UI, but export happens at the
@@ -121,11 +148,27 @@ pub fn generate_full_export(profile: &EnvProfile, mode: OperationMode) -> String
     for var in order {
         if let Some(parts) = groups.remove(&var) {
             let sep = join_separator(&parts, ":");
-            let joined = parts.iter().map(entry_value).collect::<Vec<_>>().join(&sep);
-            lines.push(export_assignment(&var, &joined, &sep, mode));
+            lines.push(export_assignment(
+                &var,
+                &escaped_value(&parts, &sep, secrets),
+                &sep,
+                mode,
+            ));
         }
     }
     lines.join("\n")
+}
+
+fn escaped_value(parts: &[Entry], sep: &str, secrets: &Secrets) -> String {
+    let secret = parts.iter().find_map(|e| match e {
+        Entry::Secret { name } => secrets.get(name),
+        _ => None,
+    });
+    if let Some(value) = secret {
+        return shell_double_quote_secret(value);
+    }
+    let joined = parts.iter().map(entry_value).collect::<Vec<_>>().join(sep);
+    shell_double_quote_literal(&joined)
 }
 
 /// Exports the given profile as export commands (without a shebang)
@@ -133,8 +176,8 @@ pub fn generate_full_export(profile: &EnvProfile, mode: OperationMode) -> String
 pub fn export_profile(profile_name: &str, mode: OperationMode) -> Result<()> {
     let conn = db::establish_connection()?;
     let profile: EnvProfile = db::load_profile(&conn, profile_name)?;
-    let profile = crate::secrets::revealed(&conn, &profile)?;
-    let out = generate_full_export(&profile, mode);
+    let secrets = crate::secrets::unlocked(&conn, &profile, crate::encryption::configured)?;
+    let out = generate_export(&profile, &secrets, mode);
     if !out.is_empty() {
         println!("{out}");
     }
@@ -426,5 +469,24 @@ mod tests {
         let e = Entry::CFlag("-O2 -Wall".to_string());
         let line = generate_export_line(&e, OperationMode::Replace);
         assert!(line.ends_with(';'), "line did not end with ';': {line}");
+    }
+
+    #[test]
+    fn secrets_are_exported_literally() {
+        let profile = EnvProfile {
+            name: "p".to_string(),
+            entries: vec![Entry::Secret {
+                name: "PW".to_string(),
+            }],
+        };
+        let secrets = Secrets::from([("PW".to_string(), "a$b`c\\d\"e".to_string())]);
+        assert_eq!(
+            generate_export(&profile, &secrets, OperationMode::Replace),
+            "export PW=\"a\\$b\\`c\\\\d\\\"e\";"
+        );
+        assert_eq!(
+            generate_full_export(&profile, OperationMode::Replace),
+            "export PW=\"••••\";"
+        );
     }
 }
